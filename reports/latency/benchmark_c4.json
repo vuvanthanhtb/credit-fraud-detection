@@ -1,0 +1,22 @@
+{
+  "measured_at": "2026-12-11T07:24:52.919842+00:00",
+  "n_requests": 2000,
+  "concurrency": 4,
+  "throughput_rps": 233.6,
+  "client_roundtrip_ms": {
+    "p50": 12.91,
+    "p95": 29.26,
+    "p99": 31.07,
+    "max": 116.86
+  },
+  "server_processing_ms": {
+    "p50": 8.34,
+    "p95": 24.4,
+    "p99": 25.61,
+    "max": 61.12
+  },
+  "server_workers": 4,
+  "slo_ms": 50.0,
+  "p50_ms": 12.91,
+  "slo_met": true
+}

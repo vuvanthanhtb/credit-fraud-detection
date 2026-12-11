@@ -1,0 +1,105 @@
+# Cấu hình trung tâm cho toàn bộ pipeline MLOps.
+# Mọi giá trị có thể ghi đè bằng biến môi trường (xem src/fraud_detection/config.py).
+
+project:
+  name: credit_fraud_detection
+  seed: 42
+
+paths:
+  raw_data: data/raw/transactions.parquet
+  users: data/raw/users.parquet
+  merchants: data/raw/merchants.parquet
+  feature_dir: data/features            # offline store (parquet) cho Feast
+  feature_repo: feature_repo            # Feast repo (feature_store.yaml + định nghĩa)
+  model_registry: models                # model registry dạng thư mục (versioned)
+  training_frame: data/training/training_frame.parquet  # cache feature đã join (Feast + velocity)
+  reports: reports                      # báo cáo so sánh mô hình & tối ưu FPR/TPR
+  retrain_state: data/monitoring/retrain_state.json
+  prediction_log: data/monitoring/predictions.jsonl
+  feedback_log: data/monitoring/feedback.jsonl
+  drift_report: data/monitoring/drift_report.json
+
+data_generation:
+  n_users: 2000
+  n_merchants: 400
+  n_days: 60
+  start_date: null                      # null => dữ liệu kết thúc ở hôm nay (start = today - n_days)
+  avg_txn_per_user_per_day: 1.5
+  compromised_user_ratio: 0.03          # tỉ lệ thẻ bị chiếm đoạt (fraud burst)
+  isolated_fraud_rate: 0.002            # gian lận lẻ tẻ
+  risky_merchant_ratio: 0.05
+
+features:
+  label_delay_days: 7                   # nhãn gian lận chỉ biết sau N ngày (chargeback)
+  snapshot_ttl_days: 2
+  feature_service: fraud_detection_v1
+
+training:
+  valid_fraction: 0.15
+  test_fraction: 0.15
+  # Sau khi đánh giá trên holdout (quality gate), train lại model cuối trên TOÀN BỘ dữ liệu
+  # để học cả các giao dịch mới nhất (vd. kiểu gian lận mới từ feedback)
+  refit_on_full_data: true
+  xgboost:
+    n_estimators: 600
+    max_depth: 6
+    learning_rate: 0.05
+    subsample: 0.8
+    colsample_bytree: 0.8
+    min_child_weight: 3
+    reg_lambda: 1.0
+    tree_method: hist
+    eval_metric: aucpr
+    early_stopping_rounds: 50
+    # 1.0 => xác suất đầu ra được hiệu chỉnh (calibrated), ngưỡng decline có ý nghĩa trực tiếp.
+    # "auto" => neg/pos (tăng recall nhưng score bị "phóng đại").
+    scale_pos_weight: 1.0
+  # Chiến lược chọn ngưỡng REVIEW (tối ưu FPR/TPR) — chọn trên tập validation:
+  #   f1 | target_fpr | target_recall | cost   (xem reports/ để so sánh các chiến lược)
+  threshold:
+    strategy: cost
+    target_fpr: 0.001                   # tối đa 0,1% giao dịch hợp lệ bị gắn cờ
+    target_recall: 0.80
+    fp_cost: 10.0                       # chi phí (USD) xử lý 1 báo nhầm: review + phiền khách hàng
+  # Quality gate: model chỉ được promote nếu đạt các ngưỡng này
+  promotion:
+    min_pr_auc: 0.60
+    min_recall_at_threshold: 0.50
+    max_regression: 0.01                # không được kém model production quá 0.01 PR-AUC
+    # So champion/challenger trên giao dịch MỚI HƠN lúc champion được train; cần tối thiểu
+    # số gian lận này để phép so sánh có ý nghĩa thống kê
+    min_oos_positives: 20
+
+serving:
+  redis_host: localhost
+  redis_port: 6379
+  redis_db: 1                           # DB riêng cho velocity/cache (Feast dùng DB 0)
+  decline_threshold: 0.90               # score >= ngưỡng này -> DECLINE
+  # score >= threshold của model (chọn khi train) -> REVIEW, còn lại -> APPROVE
+  prediction_cache_ttl_seconds: 86400
+  model_poll_seconds: 30                # API tự nạp model mới khi production pointer thay đổi
+  velocity_window_seconds: 86400
+  top_reasons: 3
+
+monitoring:
+  psi_bins: 10
+  psi_warning: 0.10
+  psi_alert: 0.25
+  min_samples: 200
+  # Feature lịch luôn "drift" khi cửa sổ quan sát ngắn (vd. 1 giờ) -> không dùng để cảnh báo
+  exclude_features: [hour, day_of_week, is_night]
+  # Chính sách auto-retraining
+  retrain:
+    min_alert_features: 3               # retrain khi >= N feature có PSI >= psi_alert
+    score_psi_alert: true               # ... hoặc khi phân phối score drift
+    min_labeled: 30                     # số nhãn feedback tối thiểu để đánh giá hiệu năng
+    min_recall: 0.60                    # ... hoặc khi recall thực tế (từ feedback) < ngưỡng
+    # ... hoặc khi FPR thực tế > ngưỡng. FPR kỳ vọng ~0,5% nhưng dao động theo ngày tới ~1,5%
+    # (ngưỡng chi phí rất thấp) -> đặt ~6x kỳ vọng để không retrain thừa vì nhiễu
+    max_fpr: 0.03
+    cooldown_minutes: 60                # tránh retrain liên tục
+    interval_seconds: 600               # chu kỳ của monitor loop
+
+comparison:
+  autoencoder_max_train: 60000          # số giao dịch hợp lệ tối đa để train autoencoder
+  fpr_targets: [0.001, 0.005, 0.01]     # báo cáo TPR tại các mức FPR này

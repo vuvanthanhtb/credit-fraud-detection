@@ -1,0 +1,12 @@
+project: credit_fraud_detection
+provider: local
+# Registry: metadata của entity / feature view (đường dẫn tương đối theo thư mục feature_repo)
+registry: ../data/feast/registry.db
+# Offline store: đọc parquet do feature pipeline sinh ra (dùng cho training, point-in-time join)
+offline_store:
+  type: file
+# Online store: Redis, phục vụ tra cứu feature độ trễ thấp khi inference
+online_store:
+  type: redis
+  connection_string: "${FEAST_REDIS_CONNECTION}"
+entity_key_serialization_version: 3

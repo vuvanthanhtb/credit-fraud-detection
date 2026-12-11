@@ -1,0 +1,61 @@
+x-app-env: &app-env
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  FEAST_REDIS_CONNECTION: redis:6379
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports: ["6379:6379"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Chạy một lần: sinh dữ liệu -> feature -> feast apply -> train -> materialize -> backfill
+  pipeline:
+    build: .
+    image: credit-fraud-detection:latest
+    command: ["python", "pipelines/run_pipeline.py"]
+    environment: *app-env
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+    depends_on:
+      redis: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    build: .
+    image: credit-fraud-detection:latest
+    environment:
+      <<: *app-env
+      WEB_CONCURRENCY: "4"
+    ports: ["8000:8000"]
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+    depends_on:
+      redis: { condition: service_healthy }
+      pipeline: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  # Giám sát drift + hiệu năng thực tế mỗi 10 phút; tự retrain & promote khi cần.
+  # API tự nạp model mới (watcher), không cần restart.
+  monitor:
+    image: credit-fraud-detection:latest
+    command: ["python", "pipelines/run_pipeline.py", "--steps", "monitor", "--loop"]
+    environment: *app-env
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+    depends_on:
+      redis: { condition: service_healthy }
+      pipeline: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+volumes:
+  redis-data:
