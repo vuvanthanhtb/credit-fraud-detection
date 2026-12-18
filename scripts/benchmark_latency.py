@@ -19,13 +19,14 @@ from pathlib import Path
 
 import httpx
 import numpy as np
-import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from fraud_detection.config import load_config  # noqa: E402
+from fraud_detection.data.dataset import PCA_COLUMNS, load_base  # noqa: E402
 
 
 def main() -> int:
+    """Gửi request thật tới /v1/predict, đo độ trễ và ghi kết quả benchmark ra JSON."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://localhost:8000")
     ap.add_argument("--n", type=int, default=1000)
@@ -35,17 +36,13 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = load_config()
-    tx = pd.read_parquet(cfg.path("raw_data")).sample(args.n + 50, random_state=1)
+    tx = load_base(cfg).sample(args.n + 50, random_state=1)
     bodies = [
         {
             "transaction_id": f"BENCH-{uuid.uuid4().hex[:12]}",
-            "user_id": int(r.user_id),
-            "merchant_id": int(r.merchant_id),
-            "amount": float(r.amount),
-            "channel": r.channel,
-            "merchant_category": r.merchant_category,
-            "latitude": float(r.latitude),
-            "longitude": float(r.longitude),
+            "Time": float(r.Time),
+            **{c: float(getattr(r, c)) for c in PCA_COLUMNS},
+            "Amount": float(r.Amount),
         }
         for r in tx.itertuples(index=False)
     ]
@@ -54,6 +51,7 @@ def main() -> int:
         client.post("/v1/predict", json=b).raise_for_status()
 
     def call(body):
+        """Gửi một request và trả về (độ trễ phía client, độ trễ server báo về) theo ms."""
         t0 = time.perf_counter()
         r = client.post("/v1/predict", json=body)
         r.raise_for_status()
@@ -67,6 +65,7 @@ def main() -> int:
     server_ms = np.array([r[1] for r in results])
 
     def pct(a):
+        """Tính các phân vị p50/p95/p99 và giá trị lớn nhất của mảng độ trễ."""
         return {f"p{q}": round(float(np.percentile(a, q)), 2) for q in (50, 95, 99)} | {
             "max": round(float(a.max()), 2)
         }

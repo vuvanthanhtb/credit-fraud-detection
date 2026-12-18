@@ -1,22 +1,22 @@
 {
-  "measured_at": "2026-12-11T07:24:52.919842+00:00",
+  "measured_at": "2026-12-18T14:29:20.474687+00:00",
   "n_requests": 2000,
   "concurrency": 4,
-  "throughput_rps": 233.6,
+  "throughput_rps": 2075.2,
   "client_roundtrip_ms": {
-    "p50": 12.91,
-    "p95": 29.26,
-    "p99": 31.07,
-    "max": 116.86
+    "p50": 1.78,
+    "p95": 2.76,
+    "p99": 3.34,
+    "max": 32.22
   },
   "server_processing_ms": {
-    "p50": 8.34,
-    "p95": 24.4,
-    "p99": 25.61,
-    "max": 61.12
+    "p50": 0.62,
+    "p95": 0.91,
+    "p99": 1.13,
+    "max": 30.93
   },
   "server_workers": 4,
   "slo_ms": 50.0,
-  "p50_ms": 12.91,
+  "p50_ms": 1.78,
   "slo_met": true
 }

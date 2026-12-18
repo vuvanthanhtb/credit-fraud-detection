@@ -4,41 +4,27 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from fraud_detection.data.dataset import PCA_COLUMNS, RAW_COLUMNS
+
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 
-@pytest.fixture
-def small_transactions() -> pd.DataFrame:
-    """Bộ giao dịch nhỏ, xác định được, gồm 2 user và 1 cụm burst."""
-    base = pd.Timestamp("2026-01-10 12:00", tz="UTC")
-    rows = [
-        # user 1: giao dịch đều đặn
-        ("T1", base - pd.Timedelta(hours=30), 1, 10, 20.0, 21.0, 105.8),
-        ("T2", base - pd.Timedelta(hours=5), 1, 11, 30.0, 21.0, 105.8),
-        ("T3", base - pd.Timedelta(minutes=50), 1, 10, 25.0, 21.0, 105.8),
-        ("T4", base - pd.Timedelta(minutes=10), 1, 12, 500.0, 1.35, 103.8),  # nhảy sang Singapore
-        ("T5", base, 1, 12, 700.0, 1.35, 103.8),
-        # user 2: một giao dịch duy nhất
-        ("T6", base - pd.Timedelta(hours=2), 2, 10, 15.0, 10.8, 106.7),
-    ]
-    df = pd.DataFrame(
-        rows,
-        columns=[
-            "transaction_id",
-            "event_timestamp",
-            "user_id",
-            "merchant_id",
-            "amount",
-            "latitude",
-            "longitude",
-        ],
-    )
-    df["channel"] = "pos"
-    df["merchant_category"] = "grocery"
-    df["is_fraud"] = [0, 0, 0, 1, 1, 0]
-    return df.sort_values("event_timestamp").reset_index(drop=True)
+def _fake_creditcard(n: int = 2000, seed: int = 0, fraud_rate: float = 0.02) -> pd.DataFrame:
+    """Cùng schema với creditcard.csv: Time, V1..V28, Amount, Class."""
+    rng = np.random.default_rng(seed)
+    df = pd.DataFrame(rng.normal(size=(n, 28)), columns=PCA_COLUMNS)
+    df.insert(0, "Time", np.sort(rng.uniform(0, 172_800, n)).round())
+    df["Amount"] = rng.lognormal(3, 1.2, n).round(2)
+    df["Class"] = (rng.random(n) < fraud_rate).astype(int)
+    df.loc[df.Class == 1, "V14"] -= 4  # tín hiệu học được, như V14 trong dữ liệu thật
+    return df[RAW_COLUMNS]
 
 
 @pytest.fixture
 def rng():
     return np.random.default_rng(0)
+
+
+@pytest.fixture
+def fake_creditcard():
+    return _fake_creditcard

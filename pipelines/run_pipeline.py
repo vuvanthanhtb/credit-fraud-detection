@@ -1,21 +1,16 @@
-"""Orchestrator cho pipeline MLOps end-to-end.
+"""Orchestrator cho pipeline MLOps end-to-end trên dữ liệu creditcard.csv.
 
 Các bước (chạy theo thứ tự, chọn bằng --steps):
-  generate     sinh dữ liệu giao dịch tổng hợp            (data ingestion)
-  features     tính feature batch -> offline store parquet (feature pipeline)
-  apply        đăng ký định nghĩa feature vào Feast registry
   train        training + đánh giá + quality gate + registry + promote
-  materialize  đẩy feature mới nhất lên online store Redis
-  backfill     nạp lịch sử 24h gần nhất vào Redis velocity store
+  compare      so sánh RF / XGBoost / Isolation Forest / Autoencoder + báo cáo FPR/TPR
   drift        tính PSI drift từ log dự đoán (exit 2 nếu drift)
   ingest       nạp giao dịch production + nhãn phản hồi vào dữ liệu huấn luyện
-  compare      so sánh RF / XGBoost / Isolation Forest / Autoencoder + báo cáo FPR/TPR
   monitor      drift + hiệu năng thực tế -> tự retrain nếu cần (có cooldown)
 
 Ví dụ:
-  python pipelines/run_pipeline.py                                    # toàn bộ lần đầu
-  python pipelines/run_pipeline.py --steps ingest,features,apply,train,materialize  # retrain
-  python pipelines/run_pipeline.py --steps monitor --loop             # auto-retraining liên tục
+  python pipelines/run_pipeline.py                              # train lần đầu
+  python pipelines/run_pipeline.py --steps ingest,train         # retrain
+  python pipelines/run_pipeline.py --steps monitor --loop       # auto-retraining liên tục
 """
 
 from __future__ import annotations
@@ -31,79 +26,45 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 log = logging.getLogger("pipeline")
 
-DEFAULT_STEPS = ["generate", "features", "apply", "train", "materialize", "backfill"]
-RETRAIN_STEPS = ["ingest", "features", "apply", "train", "materialize"]
-
-
-def step_generate():
-    from fraud_detection.data import generate
-
-    generate.main()
-
-
-def step_features():
-    from fraud_detection.features import build
-
-    build.main()
-
-
-def step_apply():
-    from fraud_detection.features import store
-
-    store.apply()
+DEFAULT_STEPS = ["train"]
+RETRAIN_STEPS = ["ingest", "train"]
 
 
 def step_train():
+    """Bước train: huấn luyện, đánh giá, quality gate và promote model."""
     from fraud_detection.training import train
 
     train.train(promote=True)
 
 
-def step_materialize():
-    from fraud_detection.features import store
-
-    store.materialize()
-
-
-def step_backfill():
-    import pandas as pd
-    import redis
-
-    from fraud_detection.config import load_config
-    from fraud_detection.features.realtime import VelocityStore
-
-    cfg = load_config()
-    client = redis.Redis(host=cfg.redis_host, port=cfg.redis_port, db=cfg["serving"]["redis_db"])
-    tx = pd.read_parquet(cfg.path("raw_data"))
-    n = VelocityStore(client, cfg["serving"]["velocity_window_seconds"]).backfill(tx)
-    log.info("Backfill velocity store: %d giao dịch gần nhất", n)
-
-
 def step_drift() -> int:
+    """Bước drift: tính PSI từ log dự đoán, trả 2 nếu có drift."""
     from fraud_detection.monitoring import drift
 
     return drift.main()
 
 
 def step_ingest():
+    """Bước ingest: nạp giao dịch production và nhãn phản hồi vào dữ liệu huấn luyện."""
     from fraud_detection.data import ingest
 
     ingest.ingest()
 
 
 def step_compare():
+    """Bước compare: so sánh 4 mô hình và sinh báo cáo FPR/TPR."""
     from fraud_detection.training import compare
 
     compare.run()
 
 
 def step_monitor() -> int:
-    """Kiểm tra drift + hiệu năng; retrain (ingest -> ... -> materialize) khi chính sách yêu cầu."""
+    """Kiểm tra drift + hiệu năng; retrain (ingest -> train) khi chính sách yêu cầu."""
     from datetime import datetime, timezone
 
     from fraud_detection.config import load_config
     from fraud_detection.monitoring import retrain_policy
-    from fraud_detection.training.registry import ModelRegistry
+    from fraud_detection.training.registry import get_registry
 
     cfg = load_config()
     report = retrain_policy.check()
@@ -115,7 +76,7 @@ def step_monitor() -> int:
             )
         return 0
     log.warning("AUTO-RETRAIN: %s", "; ".join(decision["reasons"]))
-    registry = ModelRegistry(cfg.path("model_registry"))
+    registry = get_registry(cfg)
     before = registry.production_version()
     run(RETRAIN_STEPS)
     after = registry.production_version()
@@ -134,21 +95,29 @@ def step_monitor() -> int:
     return 0
 
 
+# Các bước của pipeline, chọn bằng: python pipelines/run_pipeline.py --steps <bước 1>,<bước 2>
 STEPS = {
-    "generate": step_generate,
-    "features": step_features,
-    "apply": step_apply,
+    # Huấn luyện XGBoost trên creditcard.csv (+ dữ liệu production), chọn ngưỡng trên validation,
+    # đánh giá trên test, kiểm tra quality gate, so champion/challenger rồi promote model lên
+    # production (alias "production" trong MLflow hoặc production.json khi dùng registry local).
     "train": step_train,
-    "materialize": step_materialize,
-    "backfill": step_backfill,
+    # Giám sát drift: so phân phối feature và điểm dự đoán trong log API với phân phối tham chiếu
+    # lúc train (chỉ số PSI); trả mã thoát 2 nếu phát hiện drift.
     "drift": step_drift,
+    # Nạp giao dịch thật từ log API cùng nhãn phản hồi (gian lận / hợp lệ) vào
+    # data/raw/production.parquet để dùng cho lần train sau.
     "ingest": step_ingest,
+    # So sánh 4 mô hình (XGBoost, Random Forest, Isolation Forest, Autoencoder) trên cùng cách chia,
+    # sinh báo cáo và biểu đồ đánh đổi FPR/TPR trong thư mục reports/.
     "compare": step_compare,
+    # Vòng MLOps tự động: kiểm tra drift + hiệu năng model trên dữ liệu có nhãn; nếu chính sách
+    # retrain yêu cầu thì chạy ingest rồi train (model mới qua quality gate sẽ tự lên production).
     "monitor": step_monitor,
 }
 
 
 def run(steps: list[str]) -> int:
+    """Chạy lần lượt các bước được chọn; dừng và trả mã lỗi nếu một bước thất bại."""
     for name in steps:
         if name not in STEPS:
             raise SystemExit(f"Bước không hợp lệ: {name}. Chọn trong {list(STEPS)}")
@@ -163,6 +132,7 @@ def run(steps: list[str]) -> int:
 
 
 def main() -> int:
+    """Đọc tham số dòng lệnh rồi chạy pipeline một lần hoặc lặp theo chu kỳ."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -175,7 +145,7 @@ def main() -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s | %(message)s"
     )
-    logging.getLogger("feast").setLevel(logging.WARNING)
+    logging.getLogger("matplotlib").setLevel(logging.WARNING)
     steps = [s.strip() for s in args.steps.split(",") if s.strip()]
     if not args.loop:
         return run(steps)

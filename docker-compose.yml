@@ -1,61 +1,77 @@
-x-app-env: &app-env
-  REDIS_HOST: redis
-  REDIS_PORT: "6379"
-  FEAST_REDIS_CONNECTION: redis:6379
+# Stack production: MLflow (tracking + model registry) + pipeline train + API + monitor.
+# Dữ liệu (data/raw/creditcard.csv) được mount từ máy host; model nằm trong MLflow (./mlflow).
+#
+# Image lấy từ biến IMAGE (CI/CD đặt thành ghcr.io/<repo>:<commit>); chạy cục bộ thì build từ Dockerfile.
+x-app: &app
+  image: ${IMAGE:-credit-fraud-detection:latest}
+  build: .
+  environment:
+    MODEL_REGISTRY_BACKEND: mlflow
+    MLFLOW_TRACKING_URI: http://mlflow:5000
+  volumes:
+    - ./data:/app/data
 
 services:
-  redis:
-    image: redis:7.4-alpine
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
-    ports: ["6379:6379"]
-    volumes: [redis-data:/data]
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  # Chạy một lần: sinh dữ liệu -> feature -> feast apply -> train -> materialize -> backfill
-  pipeline:
+  # MLflow server: lưu run (params, metrics), artifact model và registry (alias "production").
+  # Backend SQLite + artifact trong ./mlflow. Chỉ mở cổng trên 127.0.0.1 của máy chủ:
+  # xem UI từ xa bằng SSH tunnel (ssh -L 5000:localhost:5000 <server>), không public ra Internet.
+  mlflow:
+    image: ${IMAGE:-credit-fraud-detection:latest}
     build: .
-    image: credit-fraud-detection:latest
-    command: ["python", "pipelines/run_pipeline.py"]
-    environment: *app-env
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --port=5000
+      - --workers=2
+      - --backend-store-uri=sqlite:////mlflow/mlflow.db
+      - --serve-artifacts
+      - --artifacts-destination=/mlflow/artifacts
+      # Chống DNS rebinding: chỉ nhận request gửi tới các tên host này
+      - --allowed-hosts=mlflow,mlflow:5000,localhost,localhost:5000,127.0.0.1,127.0.0.1:5000
+    environment:
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    ports: ["127.0.0.1:${MLFLOW_PORT:-5000}:5000"]
     volumes:
-      - ./data:/app/data
-      - ./models:/app/models
+      - ./mlflow:/mlflow
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:5000/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  # Chạy một lần: train trên creditcard.csv -> ghi run vào MLflow -> quality gate
+  # -> đăng ký model version -> gán alias "production" (= đưa lên production).
+  pipeline:
+    <<: *app
+    command: ["python", "pipelines/run_pipeline.py", "--steps", "train"]
+    healthcheck: { disable: true }  # không chạy HTTP server
     depends_on:
-      redis: { condition: service_healthy }
+      mlflow: { condition: service_healthy }
     restart: "no"
 
+  # API nạp model mang alias "production" từ MLflow; cứ 30 giây kiểm tra alias,
+  # đổi version thì tự nạp model mới, không cần restart.
   api:
-    build: .
-    image: credit-fraud-detection:latest
+    <<: *app
     environment:
-      <<: *app-env
+      MODEL_REGISTRY_BACKEND: mlflow
+      MLFLOW_TRACKING_URI: http://mlflow:5000
       WEB_CONCURRENCY: "4"
-    ports: ["8000:8000"]
-    volumes:
-      - ./data:/app/data
-      - ./models:/app/models
+    ports: ["${API_PORT:-8000}:8000"]
     depends_on:
-      redis: { condition: service_healthy }
+      mlflow: { condition: service_healthy }
       pipeline: { condition: service_completed_successfully }
     restart: unless-stopped
 
-  # Giám sát drift + hiệu năng thực tế mỗi 10 phút; tự retrain & promote khi cần.
-  # API tự nạp model mới (watcher), không cần restart.
+  # Giám sát drift + hiệu năng thực tế mỗi 10 phút; tự retrain, model mới qua quality gate
+  # được gán alias "production" trong MLflow và API tự chuyển sang.
   monitor:
-    image: credit-fraud-detection:latest
+    <<: *app
     command: ["python", "pipelines/run_pipeline.py", "--steps", "monitor", "--loop"]
-    environment: *app-env
-    volumes:
-      - ./data:/app/data
-      - ./models:/app/models
+    healthcheck: { disable: true }  # không chạy HTTP server
     depends_on:
-      redis: { condition: service_healthy }
+      mlflow: { condition: service_healthy }
       pipeline: { condition: service_completed_successfully }
     restart: unless-stopped
-
-volumes:
-  redis-data:

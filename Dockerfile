@@ -1,11 +1,15 @@
-# Một image dùng chung cho API và pipeline (training / feature) -> đảm bảo cùng code, cùng dependency.
+# Một image dùng chung cho API, pipeline (training / monitor) và MLflow server
+# -> đảm bảo cùng code, cùng dependency.
 FROM python:3.11-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    FRAUD_PROJECT_ROOT=/app
+    PIP_DEFAULT_TIMEOUT=120 \
+    FRAUD_PROJECT_ROOT=/app \
+    MLFLOW_DISABLE_AGENT_HINT=1 \
+    GIT_PYTHON_REFRESH=quiet
 
 # libgomp1: OpenMP runtime cho XGBoost
 RUN apt-get update \
@@ -21,13 +25,12 @@ RUN pip install .
 
 COPY src ./src
 COPY configs ./configs
-COPY feature_repo ./feature_repo
 COPY pipelines ./pipelines
 COPY scripts ./scripts
 RUN pip install --no-deps . \
     && useradd --create-home --uid 1000 app \
-    && mkdir -p data models \
-    && chown -R app:app /app
+    && mkdir -p data models /tmp/prometheus /mlflow \
+    && chown -R app:app /app /tmp/prometheus /mlflow
 USER app
 
 # Nhiều worker (GIL => 1 tiến trình chỉ dùng 1 core); metric Prometheus gộp qua multiprocess dir

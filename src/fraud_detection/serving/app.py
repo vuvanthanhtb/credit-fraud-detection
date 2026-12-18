@@ -13,20 +13,19 @@ import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-import redis
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
 
 from fraud_detection import __version__
 from fraud_detection.config import load_config
-from fraud_detection.serving.predictor import FeastOnlineFeatureClient, FraudPredictor
+from fraud_detection.serving.predictor import FraudPredictor
 from fraud_detection.serving.schemas import (
     FeedbackRequest,
     ModelInfo,
     PredictionResponse,
     TransactionRequest,
 )
-from fraud_detection.training.registry import ModelRegistry
+from fraud_detection.training.registry import get_registry
 
 log = logging.getLogger(__name__)
 
@@ -62,17 +61,10 @@ def _metrics_app():
 
 
 def build_predictor() -> FraudPredictor:
-    """Tạo predictor thật: Feast online store + Redis + model registry."""
-    from fraud_detection.features.store import feature_service_name, get_store
-
+    """Tạo predictor thật từ model registry."""
     cfg = load_config()
-    redis_client = redis.Redis(
-        host=cfg.redis_host, port=cfg.redis_port, db=cfg["serving"]["redis_db"], socket_timeout=1.0
-    )
     return FraudPredictor(
-        registry=ModelRegistry(cfg.path("model_registry")),
-        feature_client=FeastOnlineFeatureClient(get_store(), feature_service_name()),
-        redis_client=redis_client,
+        registry=get_registry(cfg),
         cfg=cfg,
         prediction_log=cfg.path("prediction_log"),
     )
@@ -91,8 +83,11 @@ def _set_model_gauge(version: str) -> None:
 
 
 def create_app(predictor: FraudPredictor | None = None) -> FastAPI:
+    """Tạo ứng dụng FastAPI với các endpoint chấm điểm, phản hồi, model và vận hành."""
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        """Nạp model khi khởi động và chạy luồng tự nạp model mới; dừng luồng khi tắt."""
         p = predictor or build_predictor()
         try:
             _set_model_gauge(p.load_model())
@@ -106,6 +101,7 @@ def create_app(predictor: FraudPredictor | None = None) -> FastAPI:
         poll = load_config()["serving"]["model_poll_seconds"]
 
         def watch() -> None:
+            """Định kỳ kiểm tra production pointer và nạp model mới nếu có thay đổi."""
             while not stop.wait(poll):
                 try:
                     new = p.refresh_if_changed()
@@ -123,47 +119,47 @@ def create_app(predictor: FraudPredictor | None = None) -> FastAPI:
     app = FastAPI(
         title="Credit Card Fraud Detection API",
         description="Chấm điểm gian lận giao dịch thẻ tín dụng theo thời gian thực "
-        "(Feast + Redis + XGBoost).",
+        "(XGBoost, huấn luyện trên creditcard.csv).",
         version=__version__,
         lifespan=lifespan,
     )
     app.mount("/metrics", _metrics_app())
 
     def _predictor() -> FraudPredictor:
+        """Lấy predictor dùng chung của ứng dụng."""
         return app.state.predictor
 
     @app.get("/health", tags=["ops"])
     def health():
+        """Liveness: service đang chạy."""
         return {"status": "ok"}
 
     @app.get("/ready", tags=["ops"])
     def ready():
+        """Readiness: báo sẵn sàng khi đã nạp được model production."""
         p = _predictor()
-        try:
-            p.redis.ping()
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(503, f"Redis không sẵn sàng: {e}") from e
         if not p.ready:
             raise HTTPException(503, "Chưa nạp được model production")
         return {"status": "ready", "model_version": p.model.version}
 
-    # Hàm sync => FastAPI chạy trong threadpool, không chặn event loop (Feast/Redis client là sync)
+    # Hàm sync => FastAPI chạy trong threadpool, không chặn event loop (XGBoost predict là sync)
     @app.post("/v1/predict", response_model=PredictionResponse, tags=["scoring"])
     def predict(req: TransactionRequest, background: BackgroundTasks):
+        """Chấm điểm gian lận cho một giao dịch và ghi log dự đoán ở nền."""
         p = _predictor()
         if not p.ready:
             raise HTTPException(503, "Chưa nạp được model production")
         try:
             with LATENCY.time():
-                resp, features = p.predict(req)
+                resp, log_info = p.predict(req)
         except Exception as e:
             ERRORS.inc()
             log.exception("Lỗi khi dự đoán %s", req.transaction_id)
             raise HTTPException(500, "Lỗi nội bộ khi chấm điểm giao dịch") from e
         PREDICTIONS.labels(decision=resp["decision"], cached=str(resp["cached"]).lower()).inc()
-        if features is not None:
+        if log_info is not None:
             SCORES.observe(resp["fraud_probability"])
-            background.add_task(p.log_prediction, req, resp, features)
+            background.add_task(p.log_prediction, req, resp, log_info)
         return resp
 
     @app.post("/v1/feedback", tags=["scoring"])
@@ -180,6 +176,7 @@ def create_app(predictor: FraudPredictor | None = None) -> FastAPI:
 
     @app.get("/v1/model", response_model=ModelInfo, tags=["model"])
     def model_info():
+        """Trả thông tin model đang phục vụ: version, ngưỡng, metric test."""
         p = _predictor()
         if not p.ready:
             raise HTTPException(503, "Chưa nạp được model production")
@@ -187,7 +184,6 @@ def create_app(predictor: FraudPredictor | None = None) -> FastAPI:
         return ModelInfo(
             version=m["version"],
             created_at=m["created_at"],
-            feature_service=m["feature_service"],
             n_features=len(m["features"]),
             threshold=m["threshold"],
             test_metrics=m["metrics"]["test"],

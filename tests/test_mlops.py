@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from fraud_detection.config import load_config
+from fraud_detection.data.dataset import PCA_COLUMNS
 from fraud_detection.data.ingest import logged_transactions
 from fraud_detection.monitoring.retrain_policy import decide, live_performance
 from fraud_detection.training.evaluate import (
@@ -70,8 +71,7 @@ def test_all_four_models_fit_and_score(rng):
 
     cfg = load_config()
     X = rng.normal(size=(600, 6))
-    X[rng.random(X.shape) < 0.05] = np.nan  # có giá trị thiếu như dữ liệu thật
-    y = (np.nan_to_num(X[:, 0]) > 1.5).astype(int)
+    y = (X[:, 0] > 1.5).astype(int)
     models = [
         compare.fit_xgboost(cfg, X[:400], y[:400], X[400:], y[400:]),
         compare.fit_random_forest(cfg, X[:400], y[:400]),
@@ -97,16 +97,12 @@ def _write_logs(tmp_path, decisions, fraud_ids, version="v1"):
                         "decision": d,
                         "fraud_probability": 0.5,
                         "features": {},
+                        "time": 60.0 * i,
                         "request": {
                             "transaction_id": f"T{i}",
-                            "user_id": 1,
-                            "merchant_id": 2,
-                            "amount": 10.0,
-                            "channel": "pos",
-                            "merchant_category": "grocery",
-                            "latitude": 21.0,
-                            "longitude": 105.0,
-                            "timestamp": f"2026-01-01T00:{i:02d}:00+00:00",
+                            "Time": None,
+                            "Amount": 10.0,
+                            **{c: 0.0 for c in PCA_COLUMNS},
                         },
                     }
                 )
@@ -121,8 +117,8 @@ def _write_logs(tmp_path, decisions, fraud_ids, version="v1"):
 def test_ingest_labels_from_feedback(tmp_path):
     pred, fb = _write_logs(tmp_path, ["APPROVE", "REVIEW", "DECLINE"], ["T1"])
     df = logged_transactions(pred, fb)
-    assert list(df["is_fraud"]) == [0, 1, 0]  # không có phản hồi => coi là hợp lệ
-    assert str(df["event_timestamp"].dtype).startswith("datetime64")
+    assert list(df["Class"]) == [0, 1, 0]  # không có phản hồi => coi là hợp lệ
+    assert list(df["Time"]) == [0.0, 60.0, 120.0]  # Time thực tế dùng khi chấm điểm
 
 
 def test_live_performance(tmp_path):
@@ -185,65 +181,44 @@ def test_cooldown_blocks_retrain():
     assert decide(drift, HEALTHY, old, CFG, NOW)["retrain"] is True
 
 
-def test_ingest_is_idempotent(tmp_path, monkeypatch):
+def test_ingest_is_idempotent_and_updates_labels(tmp_path):
     from fraud_detection.data import ingest as ingest_mod
 
-    raw = tmp_path / "raw.parquet"
-    pd.DataFrame(
-        {
-            "transaction_id": ["OLD"],
-            "event_timestamp": pd.to_datetime(["2025-12-31"], utc=True),
-            "user_id": [1],
-            "merchant_id": [2],
-            "merchant_category": ["gas"],
-            "channel": ["pos"],
-            "amount": [5.0],
-            "latitude": [21.0],
-            "longitude": [105.0],
-            "is_fraud": [0],
-        }
-    ).to_parquet(raw)
-    pred, fb = _write_logs(tmp_path, ["APPROVE", "REVIEW"], ["T1"])
+    out = tmp_path / "production.parquet"
+    pred, fb = _write_logs(tmp_path, ["APPROVE", "REVIEW"], [])
 
     class Cfg(dict):
         def path(self, key):
-            return {"prediction_log": pred, "feedback_log": fb, "raw_data": raw}[key]
+            return {"prediction_log": pred, "feedback_log": fb, "production_data": out}[key]
 
     assert ingest_mod.ingest(Cfg()) == 2
+    # nhãn đến muộn (chargeback) cho T1 -> cập nhật tại chỗ, không nhân bản dòng
+    with open(fb, "a") as f:
+        f.write(json.dumps({"transaction_id": "T1", "is_fraud": True}) + "\n")
     assert ingest_mod.ingest(Cfg()) == 2
-    out = pd.read_parquet(raw)
-    assert len(out) == 3 and out.set_index("transaction_id").loc["T1", "is_fraud"] == 1
+    df = pd.read_parquet(out)
+    assert list(df["transaction_id"]) == ["T0", "T1"] and list(df["Class"]) == [0, 1]
 
 
 # --------------------------------------------------------------- chia cửa sổ dữ liệu mới
-def test_new_window_split_by_customer_group(rng):
+def test_new_window_split_halves_unseen_rows(rng):
     from types import SimpleNamespace
 
     from fraud_detection.training.train import split_new_window, time_split
 
-    n = 4000
-    df = pd.DataFrame(
-        {
-            "transaction_id": [f"T{i}" for i in range(n)],
-            "event_timestamp": pd.date_range("2026-01-01", periods=n, freq="min", tz="UTC"),
-            "user_id": rng.integers(1, 300, n),
-            "is_fraud": 0,
-        }
-    )
-    trained_until = df["event_timestamp"].iloc[3600]
-    df.loc[3601:, "is_fraud"] = (rng.random(n - 3601) < 0.3).astype(int)  # kiểu gian lận mới
+    n, n_seen = 4000, 3600
+    df = pd.DataFrame({"transaction_id": [f"T{i}" for i in range(n)], "Class": 0})
+    df.loc[n_seen:, "Class"] = (rng.random(n - n_seen) < 0.3).astype(int)  # gian lận mới
     registry = SimpleNamespace(
         production_version=lambda: "v1",
-        load=lambda v=None: SimpleNamespace(metadata={"trained_until": str(trained_until)}),
+        load=lambda v=None: SimpleNamespace(metadata={"n_rows_seen": n_seen}),
     )
     tr, va, te = time_split(df, 0.15, 0.15)
     tr2, va2, te2, info = split_new_window(df, tr, va, te, registry, min_positives=20)
 
     assert info["applied"] and info["n_learn_fraud"] > 0
-    new = df[df.event_timestamp > trained_until]
-    learn_users = set(new[new.transaction_id.isin(tr2.transaction_id)].user_id)
-    holdout_users = set(new[new.transaction_id.isin(info["holdout_ids"])].user_id)
-    assert learn_users and holdout_users and not (learn_users & holdout_users)  # không rò rỉ
+    learn = set(tr2.transaction_id) & set(df.transaction_id.iloc[n_seen:])
+    assert learn and not (learn & info["holdout_ids"])  # không rò rỉ
     assert info["holdout_ids"] <= set(te2.transaction_id)
     assert len(tr2) + len(va2) + len(te2) == n  # không mất / trùng dòng
 
@@ -253,6 +228,6 @@ def test_new_window_not_applied_without_champion():
 
     from fraud_detection.training.train import split_new_window
 
-    df = pd.DataFrame({"transaction_id": ["a"], "is_fraud": [0]})
+    df = pd.DataFrame({"transaction_id": ["a"], "Class": [0]})
     registry = SimpleNamespace(production_version=lambda: None)
     assert split_new_window(df, df, df, df, registry, 20)[3]["applied"] is False

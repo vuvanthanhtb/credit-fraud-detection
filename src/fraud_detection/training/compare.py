@@ -9,6 +9,7 @@ Bốn mô hình trên CÙNG feature, CÙNG cách chia theo thời gian (train/va
 Mọi ngưỡng đều được CHỌN TRÊN VALIDATION rồi ĐO TRÊN TEST (không nhìn trộm tập test).
 
 Chạy: python -m fraud_detection.training.compare
+Dữ liệu: creditcard.csv được cấp (không gồm dữ liệu production).
 Đầu ra: reports/model_comparison.json, reports/figures/*.png, reports/BAO_CAO_*.md
 """
 
@@ -26,13 +27,12 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 from sklearn.ensemble import IsolationForest, RandomForestClassifier
-from sklearn.impute import SimpleImputer
 from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
 from sklearn.neural_network import MLPRegressor
-from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import QuantileTransformer
 
 from fraud_detection.config import load_config
+from fraud_detection.data.dataset import load_base
 from fraud_detection.features.transform import MODEL_FEATURES, build_model_frame
 from fraud_detection.training.evaluate import (
     evaluate,
@@ -41,7 +41,7 @@ from fraud_detection.training.evaluate import (
     select_threshold,
     tpr_at_fpr,
 )
-from fraud_detection.training.train import load_training_frame, time_split
+from fraud_detection.training.train import time_split
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +59,7 @@ class FittedModel:
 
 
 def fit_xgboost(cfg, X_tr, y_tr, X_va, y_va, scale_pos_weight: float = 1.0) -> FittedModel:
+    """Huấn luyện XGBoost có early stopping trên tập validation."""
     params = dict(cfg["training"]["xgboost"])
     es = params.pop("early_stopping_rounds")
     params.pop("scale_pos_weight", None)
@@ -82,6 +83,7 @@ def fit_xgboost(cfg, X_tr, y_tr, X_va, y_va, scale_pos_weight: float = 1.0) -> F
 
 
 def fit_random_forest(cfg, X_tr, y_tr) -> FittedModel:
+    """Huấn luyện Random Forest với trọng số lớp cân bằng."""
     t0 = time.perf_counter()
     m = RandomForestClassifier(
         n_estimators=300,
@@ -91,7 +93,7 @@ def fit_random_forest(cfg, X_tr, y_tr) -> FittedModel:
         n_jobs=-1,
         random_state=cfg["project"]["seed"],
     )
-    m.fit(X_tr, y_tr)  # sklearn >= 1.4 hỗ trợ NaN trực tiếp
+    m.fit(X_tr, y_tr)
     elapsed = time.perf_counter() - t0
     m.n_jobs = 1  # inference 1 giao dịch: tránh overhead song song hóa
 
@@ -105,41 +107,28 @@ def fit_random_forest(cfg, X_tr, y_tr) -> FittedModel:
 
 
 def fit_isolation_forest(cfg, X_tr) -> FittedModel:
+    """Huấn luyện Isolation Forest (không dùng nhãn) để chấm điểm bất thường."""
     t0 = time.perf_counter()
-    pipe = Pipeline(
-        [
-            ("impute", SimpleImputer(strategy="median")),
-            (
-                "iforest",
-                IsolationForest(
-                    n_estimators=300, max_samples=4096, random_state=cfg["project"]["seed"]
-                ),
-            ),
-        ]
-    )
-    pipe.fit(X_tr)  # không dùng nhãn
+    m = IsolationForest(n_estimators=300, max_samples=4096, random_state=cfg["project"]["seed"])
+    m.fit(X_tr)  # không dùng nhãn
     return FittedModel(
         "Isolation Forest",
         "unsupervised",
-        lambda X: -pipe.score_samples(X),
+        lambda X: -m.score_samples(X),
         time.perf_counter() - t0,
         "300 cây, không dùng nhãn, điểm = -score_samples",
     )
 
 
 def fit_autoencoder(cfg, X_tr, y_tr) -> FittedModel:
+    """Huấn luyện autoencoder chỉ trên giao dịch hợp lệ; điểm là lỗi tái tạo."""
     rng = np.random.default_rng(cfg["project"]["seed"])
     legit = X_tr[y_tr == 0]
     n_max = cfg["comparison"]["autoencoder_max_train"]
     if len(legit) > n_max:
         legit = legit[rng.choice(len(legit), n_max, replace=False)]
     t0 = time.perf_counter()
-    prep = Pipeline(
-        [
-            ("impute", SimpleImputer(strategy="median")),
-            ("scale", QuantileTransformer(output_distribution="normal", random_state=0)),
-        ]
-    )
+    prep = QuantileTransformer(output_distribution="normal", random_state=0)
     Z = prep.fit_transform(legit)
     # Kiến trúc đối xứng: d -> 24 -> 8 (bottleneck) -> 24 -> d
     ae = MLPRegressor(
@@ -156,6 +145,7 @@ def fit_autoencoder(cfg, X_tr, y_tr) -> FittedModel:
     ae.fit(Z, Z)
 
     def score(X: np.ndarray) -> np.ndarray:
+        """Điểm gian lận = lỗi tái tạo trung bình (MSE) của từng giao dịch."""
         z = prep.transform(X)
         return np.mean((z - ae.predict(z)) ** 2, axis=1)
 
@@ -172,7 +162,7 @@ def fit_autoencoder(cfg, X_tr, y_tr) -> FittedModel:
 def pr_auc_ci(
     y: np.ndarray, s: np.ndarray, n_boot: int = 300, seed: int = 0
 ) -> tuple[float, float]:
-    """Khoảng tin cậy 95% của PR-AUC bằng bootstrap (tập test chỉ có ~100 gian lận => nhiễu lớn)."""
+    """Khoảng tin cậy 95% của PR-AUC bằng bootstrap (test chỉ có vài chục gian lận => nhiễu lớn)."""
     rng = np.random.default_rng(seed)
     vals = []
     for _ in range(n_boot):
@@ -184,6 +174,7 @@ def pr_auc_ci(
 
 
 def single_row_latency_ms(model: FittedModel, X: np.ndarray, n: int = 200) -> float:
+    """Đo độ trễ trung vị (ms) khi chấm điểm từng giao dịch một."""
     rows = X[np.random.default_rng(0).choice(len(X), n)]
     model.score(rows[:1])  # warm-up
     times = []
@@ -198,6 +189,7 @@ def single_row_latency_ms(model: FittedModel, X: np.ndarray, n: int = 200) -> fl
 # Đánh giá
 # ---------------------------------------------------------------------------
 def assess(cfg, model: FittedModel, data: dict[str, Any]) -> dict[str, Any]:
+    """Đánh giá một mô hình: PR-AUC, ROC-AUC, TPR theo FPR và các ngưỡng chọn trên validation."""
     s_va, s_te = model.score(data["X_va"]), model.score(data["X_te"])
     y_va, y_te, a_va, a_te = data["y_va"], data["y_te"], data["a_va"], data["a_te"]
     result: dict[str, Any] = {
@@ -288,7 +280,11 @@ def threshold_study(cfg, scores: dict[str, np.ndarray], data) -> dict[str, Any]:
             "target_recall",
             {"target_recall": tcfg["target_recall"]},
         ),
-        (f"Tối thiểu chi phí (FP = ${tcfg['fp_cost']:.0f})", "cost", {"fp_cost": tcfg["fp_cost"]}),
+        (
+            f"Tối thiểu chi phí (FP = {tcfg['fp_cost']:.0f} EUR)",
+            "cost",
+            {"fp_cost": tcfg["fp_cost"]},
+        ),
     ]
     rows = []
     for label, strategy, kw in strategies:
@@ -353,6 +349,7 @@ TEXT, TEXT_2, GRID = "#191919", "#666666", "#e6e6e6"
 
 
 def _style():
+    """Thiết lập giao diện chung cho biểu đồ matplotlib."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -383,7 +380,8 @@ def _style():
     return plt
 
 
-def make_figures(results, study, data, out_dir) -> dict[str, str]:
+def make_figures(results, study, data, out_dir, prod) -> dict[str, str]:
+    """Vẽ và lưu các biểu đồ ROC, Precision-Recall, đánh đổi ngưỡng và chi phí."""
     plt = _style()
     out_dir.mkdir(parents=True, exist_ok=True)
     y_te = data["y_te"]
@@ -441,7 +439,7 @@ def make_figures(results, study, data, out_dir) -> dict[str, str]:
     plt.close(fig)
 
     # 3) Đánh đổi TPR / FPR theo ngưỡng — hai panel (không dùng 2 trục y)
-    best = results[0]
+    best = prod  # đánh đổi ngưỡng & chi phí: vẽ cho model production
     c = operating_curve(y_te, best["_scores"]["test"])
     fig, (a1, a2) = plt.subplots(2, 1, figsize=(7.2, 6.0), sharex=True)
     a1.plot(c["threshold"], c["tpr"], color=SERIES[0], label="TPR (recall)")
@@ -482,7 +480,7 @@ def make_figures(results, study, data, out_dir) -> dict[str, str]:
             cost / 1000,
             color=SERIES[i],
             ls=LINESTYLES[i],
-            label=f"chi phí 1 báo nhầm = ${fp_cost}",
+            label=f"chi phí 1 báo nhầm = {fp_cost} EUR",
         )
         k = int(np.argmin(cost))
         ax.plot(cv["threshold"][k], cost[k] / 1000, "o", ms=8, color=SERIES[i], mec="white", mew=2)
@@ -490,7 +488,7 @@ def make_figures(results, study, data, out_dir) -> dict[str, str]:
     ax.set_xlim(1e-3, 1)
     ax.set_ylim(0, 1.6 * cv["fraud_amount"][0] / 1000)  # cắt vùng "gắn cờ tất cả" (chi phí bùng nổ)
     ax.set_xlabel("Ngưỡng gắn cờ (thang log); chấm tròn = ngưỡng tối ưu")
-    ax.set_ylabel("Chi phí kỳ vọng (nghìn USD)")
+    ax.set_ylabel("Chi phí kỳ vọng (nghìn EUR)")
     ax.set_title("Chi phí = tiền gian lận bỏ lọt + chi phí xử lý báo nhầm (validation)", loc="left")
     ax.legend(loc="upper right")
     fig.tight_layout()
@@ -504,33 +502,102 @@ def make_figures(results, study, data, out_dir) -> dict[str, str]:
 # Báo cáo Markdown
 # ---------------------------------------------------------------------------
 def _pct(x: float, d: int = 1) -> str:
+    """Định dạng tỉ lệ thành chuỗi phần trăm."""
     return f"{100 * x:.{d}f}%"
 
 
+def _overlap(a, b) -> bool:
+    """True nếu hai khoảng tin cậy chồng lấp nhau."""
+    return a[0] <= b[1] and b[0] <= a[1]
+
+
+def conclusions(report: dict[str, Any]) -> list[str]:
+    """Nhận xét suy ra từ số liệu (không viết cứng) để báo cáo đúng sau mỗi lần chạy lại."""
+    out: list[str] = []
+    res = report["models"]
+    sup = [r for r in res if r["kind"] == "supervised"]
+    uns = [r for r in res if r["kind"] == "unsupervised"]
+    xgb_r = next((r for r in res if r["model"] == "XGBoost"), None)
+    best = res[0]
+
+    if sup and uns:
+        bs, bu = max(sup, key=lambda r: r["pr_auc"]), max(uns, key=lambda r: r["pr_auc"])
+        out.append(
+            f"Mô hình có giám sát vượt xa không giám sát (PR-AUC {bs['pr_auc']:.3f} so với "
+            f"{bu['pr_auc']:.3f}), dù ROC-AUC chỉ chênh {bs['roc_auc'] - bu['roc_auc']:.3f}: "
+            "ROC-AUC gây hiểu lầm khi gian lận chỉ ~0,17%, nên PR-AUC là thước đo chính."
+        )
+    if xgb_r is not None and best is not xgb_r:
+        if _overlap(best["pr_auc_ci95"], xgb_r["pr_auc_ci95"]):
+            out.append(
+                f"{best['model']} nhỉnh hơn XGBoost ({best['pr_auc']:.3f} so với {xgb_r['pr_auc']:.3f}) "
+                "nhưng khoảng tin cậy chồng lấp, nên không có bằng chứng để đổi model production; "
+                "XGBoost vẫn được ưu tiên vì suy luận nhanh hơn và có giải thích SHAP gốc."
+            )
+        else:
+            out.append(
+                f"{best['model']} tốt hơn XGBoost có ý nghĩa ({best['pr_auc']:.3f} so với "
+                f"{xgb_r['pr_auc']:.3f}): nên tinh chỉnh siêu tham số XGBoost (độ sâu, "
+                "min_child_weight) hoặc cân nhắc đổi mô hình production."
+            )
+    elif xgb_r is not None:
+        out.append(f"XGBoost dẫn đầu (PR-AUC {xgb_r['pr_auc']:.3f}), khớp với lựa chọn production.")
+    ab = report["imbalance_ablation"]
+    if len(ab) > 1:
+        base = ab[0]
+        if all(_overlap(a["pr_auc_ci95"], base["pr_auc_ci95"]) for a in ab[1:]):
+            worst = max(ab[1:], key=lambda a: a["brier"])
+            out.append(
+                "Trọng số lớp / undersampling không cải thiện PR-AUC có ý nghĩa nhưng làm xác suất kém "
+                f"hiệu chỉnh hơn (Brier {base['brier']:.5f} → tới {worst['brier']:.5f}): giữ "
+                "`scale_pos_weight = 1` và xử lý mất cân bằng ở bước chọn ngưỡng."
+            )
+    st = report["threshold_study"]["strategies"]
+    cheapest = min(st, key=lambda r: r["cost"])
+    n_va = report["data"]["splits"]["valid"]["n_fraud"]
+    out.append(
+        f"Trên test, chiến lược rẻ nhất là **{cheapest['strategy']}** ({cheapest['cost']:,.0f} EUR). "
+        f"Validation chỉ có {n_va} gian lận nên ngưỡng chọn được nhạy với vài mẫu; khi có thêm dữ "
+        "liệu production đã gán nhãn, cửa sổ validation dài hơn sẽ cho ngưỡng ổn định hơn."
+    )
+    return out
+
+
 def write_report(cfg, report: dict[str, Any], out_path) -> None:
+    """Ghi báo cáo Markdown so sánh mô hình và tối ưu FPR/TPR."""
     res = report["models"]
     best = res[0]
+    prod = next(r for r in res if r["model"] == report["production_model"])
     st = report["threshold_study"]
     chosen = next(
         r for r in st["strategies"] if r["key"] == cfg["training"]["threshold"]["strategy"]
     )
     d = report["data"]
+    fp_cost = cfg["training"]["threshold"]["fp_cost"]
     L: list[str] = []
     w = L.append
     w("# Báo cáo so sánh mô hình & tối ưu hóa FPR/TPR")
     w("")
     w(
-        f"*Hệ thống Phát hiện Giao dịch Gian lận Tín dụng — sinh tự động lúc {report['generated_at']}*"
+        f"*Hệ thống Phát hiện Giao dịch Gian lận Tín dụng — sinh tự động lúc {report['generated_at']} "
+        "bởi `make compare`*"
+    )
+    w("")
+    w(
+        "Dữ liệu: `creditcard.csv` được cấp: giao dịch thẻ của chủ thẻ châu Âu trong 2 ngày. "
+        "Feature V1–V28 là thành phần PCA đã ẩn danh; chỉ `Time` và `Amount` (EUR) giữ nguyên."
     )
     w("")
     w("## 1. Tóm tắt")
     w("")
     w(
-        f"- Bốn mô hình được so sánh trên cùng {d['n_total']:,} giao dịch (tỉ lệ gian lận "
-        f"{_pct(d['fraud_rate'], 2)}, mất cân bằng ~1:{d['imbalance_ratio']:.0f}), chia theo thời gian."
+        f"- Bốn mô hình được so sánh trên cùng {d['n_total']:,} giao dịch (sau khi bỏ dòng trùng), "
+        f"{d['n_fraud']} gian lận ({_pct(d['fraud_rate'], 3)}, mất cân bằng ~1:{d['imbalance_ratio']:.0f}), "
+        "chia theo thời gian."
     )
     w(
-        f"- **{best['model']}** tốt nhất: PR-AUC **{best['pr_auc']:.3f}**, ROC-AUC {best['roc_auc']:.3f}, "
+        f"- **{best['model']}** tốt nhất: PR-AUC **{best['pr_auc']:.3f}** "
+        f"(KTC 95% {best['pr_auc_ci95'][0]:.2f}–{best['pr_auc_ci95'][1]:.2f}), ROC-AUC {best['roc_auc']:.3f}, "
         f"TPR {_pct(best['operating_points']['0.001']['test_tpr'])} khi FPR được giới hạn ở 0,1%."
     )
     unsup = [r for r in res if r["kind"] == "unsupervised"]
@@ -538,38 +605,41 @@ def write_report(cfg, report: dict[str, Any], out_path) -> None:
         u = max(unsup, key=lambda r: r["pr_auc"])
         w(
             f"- Mô hình không giám sát tốt nhất ({u['model']}) chỉ đạt PR-AUC {u['pr_auc']:.3f}: "
-            'phát hiện được "bất thường" nhưng nhiều giao dịch bất thường lại hợp lệ, nên FPR cao hơn hẳn.'
+            'phát hiện được "bất thường" nhưng nhiều giao dịch bất thường lại hợp lệ.'
         )
     w(
-        f"- Cấu hình production (`threshold.strategy = {cfg['training']['threshold']['strategy']}`): "
+        f"- Model production **{prod['model']}** (PR-AUC {prod['pr_auc']:.3f}) với "
+        f"`threshold.strategy = {cfg['training']['threshold']['strategy']}`: "
         f"TPR **{_pct(chosen['tpr'])}**, FPR **{_pct(chosen['fpr'], 3)}** "
         f"({chosen['fp_per_10k']:.1f} báo nhầm / 10.000 giao dịch hợp lệ), precision {_pct(chosen['precision'])}, "
         f"chặn {_pct(chosen['amount_caught_ratio'])} giá trị gian lận."
     )
-    w(
-        f"- Độ trễ suy luận 1 giao dịch: {best['model']} {best['latency_ms_single']:.2f} ms; "
-        f"toàn bộ API (Feast + Redis + model) p50 ≈ {report.get('api_latency_ms_p50', 'n/a')} ms (< 50 ms)."
-    )
+    if report.get("api_latency_ms_p50") is not None:
+        w(
+            f"- Độ trễ suy luận 1 giao dịch: {prod['model']} {prod['latency_ms_single']:.2f} ms; "
+            f"toàn bộ API p50 ≈ {report['api_latency_ms_p50']} ms (yêu cầu < 50 ms)."
+        )
     w("")
     w("## 2. Dữ liệu và thiết lập thí nghiệm")
     w("")
-    w("| Tập | Số giao dịch | Số gian lận | Tỉ lệ gian lận | Khoảng thời gian |")
+    w("| Tập | Số giao dịch | Số gian lận | Tỉ lệ gian lận | Khoảng thời gian (giờ) |")
     w("|---|---:|---:|---:|---|")
     for k, label in [("train", "Train"), ("valid", "Validation"), ("test", "Test")]:
         s = d["splits"][k]
         w(
-            f"| {label} | {s['n']:,} | {s['n_fraud']:,} | {_pct(s['fraud_rate'], 2)} | {s['start'][:10]} → {s['end'][:10]} |"
+            f"| {label} | {s['n']:,} | {s['n_fraud']} | {_pct(s['fraud_rate'], 3)} | "
+            f"{s['start_hour']:.1f} → {s['end_hour']:.1f} |"
         )
     w("")
     w(
-        f"- {len(MODEL_FEATURES)} feature: thuộc tính giao dịch, hồ sơ & thống kê lịch sử (Feast, point-in-time), "
-        "velocity thời gian thực (Redis)."
+        f"- {len(MODEL_FEATURES)} feature: V1–V28, `log(1 + Amount)`, giờ trong ngày suy từ `Time` "
+        "(cùng hàm biến đổi `features/transform.py` cho training và serving)."
     )
     w("- Chia theo thời gian (không xáo trộn) để mô phỏng đúng việc dự đoán tương lai.")
     w("- Ngưỡng luôn được chọn trên **validation** và đo trên **test**.")
     w(
-        "- PR-AUC là thước đo chính: với dữ liệu mất cân bằng nặng, ROC-AUC dễ cao giả tạo vì số lượng "
-        "giao dịch hợp lệ (TN) quá lớn."
+        "- PR-AUC (AUPRC) là thước đo chính: với dữ liệu mất cân bằng "
+        "nặng, ROC-AUC dễ cao giả tạo vì số giao dịch hợp lệ (TN) quá lớn."
     )
     w("")
     w("## 3. So sánh bốn mô hình")
@@ -590,7 +660,7 @@ def write_report(cfg, report: dict[str, Any], out_path) -> None:
     w(
         "*TPR @ FPR x: ngưỡng chọn trên validation sao cho FPR ≤ x, sau đó đo TPR thực tế trên test. "
         f"KTC 95%: khoảng tin cậy bootstrap của PR-AUC (test chỉ có {d['splits']['test']['n_fraud']} "
-        "gian lận).*"
+        "gian lận); chênh lệch nằm trong KTC chồng lấp không có ý nghĩa thống kê.*"
     )
     w("")
     w("Tại ngưỡng tối ưu F1 (chọn trên validation):")
@@ -608,22 +678,6 @@ def write_report(cfg, report: dict[str, Any], out_path) -> None:
     w("")
     w(f"![Precision-Recall]({report['figures']['pr']})")
     w("")
-    w("**Nhận xét**")
-    w("")
-    w(
-        "- Mô hình có giám sát (XGBoost, Random Forest) học được *mẫu hình gian lận cụ thể* (vị trí xa nhà, "
-        "giao dịch dồn dập, ngành hàng rủi ro, merchant có lịch sử gian lận) nên vượt xa mô hình không giám sát."
-    )
-    w(
-        "- Isolation Forest và Autoencoder không cần nhãn, phù hợp phát hiện kiểu gian lận *mới* chưa có nhãn, "
-        "nhưng gắn cờ cả những giao dịch hợp lệ hiếm gặp (du lịch, mua sắm lớn) → precision thấp. "
-        "Có thể dùng làm tín hiệu bổ trợ (thêm điểm bất thường làm feature) hoặc giám sát kiểu gian lận mới."
-    )
-    w(
-        "- XGBoost nhanh hơn Random Forest cả khi train lẫn suy luận, xử lý NaN tự nhiên, "
-        "có giải thích SHAP gốc → được chọn cho production."
-    )
-    w("")
     w("## 4. Xử lý mất cân bằng lớp (XGBoost)")
     w("")
     w(
@@ -633,40 +687,35 @@ def write_report(cfg, report: dict[str, Any], out_path) -> None:
     for a in report["imbalance_ablation"]:
         w(
             f"| {a['strategy']} | {a['n_train']:,} | {a['pr_auc']:.3f} | {a['pr_auc_ci95'][0]:.2f}–{a['pr_auc_ci95'][1]:.2f} | {a['roc_auc']:.3f} | "
-            f"{_pct(a['tpr_at_fpr_0.001'])} | {_pct(a['tpr_at_fpr_0.005'])} | {a['brier']:.4f} | {a['mean_score_legit']:.4f} |"
+            f"{_pct(a['tpr_at_fpr_0.001'])} | {_pct(a['tpr_at_fpr_0.005'])} | {a['brier']:.5f} | {a['mean_score_legit']:.5f} |"
         )
     w("")
     ab = report["imbalance_ablation"]
     base = ab[0]
     for a in ab[1:]:
         delta = a["pr_auc"] - base["pr_auc"]
-        overlap = (
-            a["pr_auc_ci95"][0] <= base["pr_auc_ci95"][1]
-            and base["pr_auc_ci95"][0] <= a["pr_auc_ci95"][1]
-        )
         w(
             f"- **{a['strategy']}**: PR-AUC {delta:+.3f} so với không xử lý"
-            + (" (khoảng tin cậy chồng lấp → không khác biệt có ý nghĩa)" if overlap else "")
-            + f"; Brier {base['brier']:.4f} → {a['brier']:.4f}; điểm trung bình của giao dịch hợp lệ "
-            f"{base['mean_score_legit']:.4f} → {a['mean_score_legit']:.4f} "
-            f"(×{a['mean_score_legit'] / max(base['mean_score_legit'], 1e-12):.1f})."
+            + (
+                " (khoảng tin cậy chồng lấp → không khác biệt có ý nghĩa)"
+                if _overlap(a["pr_auc_ci95"], base["pr_auc_ci95"])
+                else ""
+            )
+            + f"; điểm trung bình của giao dịch hợp lệ {base['mean_score_legit']:.5f} → "
+            f"{a['mean_score_legit']:.5f} (×{a['mean_score_legit'] / max(base['mean_score_legit'], 1e-12):.1f})."
         )
     w(
-        "- Undersampling bỏ phần lớn giao dịch hợp lệ và làm điểm số bị phóng đại rõ rệt — "
-        "ngưỡng DECLINE cố định (0,9) sẽ mất ý nghĩa nếu không hiệu chỉnh lại xác suất."
-    )
-    w(
-        "- Production giữ `scale_pos_weight = 1` (xác suất sát thực tế, đơn giản) và xử lý mất cân bằng ở "
-        "**bước chọn ngưỡng** (mục 5) cùng PR-AUC làm metric early-stopping; trọng số lớp là lựa chọn "
-        "thay thế hợp lệ nếu sau này cho thấy cải thiện ổn định trên nhiều lần đánh giá."
+        "- Điểm số bị phóng đại thì ngưỡng DECLINE cố định (0,9) mất ý nghĩa nếu không hiệu chỉnh lại "
+        "xác suất; production giữ `scale_pos_weight = 1` và xử lý mất cân bằng ở **bước chọn ngưỡng** "
+        "(mục 5) cùng PR-AUC làm metric early-stopping."
     )
     w("")
-    w(f"## 5. Tối ưu hóa FPR/TPR ({best['model']})")
+    w(f"## 5. Tối ưu hóa FPR/TPR (model production: {prod['model']})")
     w("")
     w("### 5.1 Các chiến lược chọn ngưỡng")
     w("")
     w(
-        "| Chiến lược (chọn trên validation) | Ngưỡng | TPR | FPR | Precision | Báo nhầm / 10k | Cảnh báo / ngày | % giá trị chặn | Chi phí test (USD) |"
+        "| Chiến lược (chọn trên validation) | Ngưỡng | TPR | FPR | Precision | Báo nhầm / 10k | Cảnh báo / ngày | % giá trị chặn | Chi phí test (EUR) |"
     )
     w("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in st["strategies"]:
@@ -678,23 +727,8 @@ def write_report(cfg, report: dict[str, Any], out_path) -> None:
         )
     w("")
     w(
-        f"Chi phí = tiền gian lận bị bỏ lọt + ${cfg['training']['threshold']['fp_cost']:.0f} × số báo nhầm "
-        "(chi phí review + phiền hà khách hàng). ✅ = cấu hình đang dùng trong production."
-    )
-    w("")
-    cheapest = min(st["strategies"], key=lambda r: r["cost"])
-    if cheapest is not chosen:
-        w(
-            f"- Trên test, **{cheapest['strategy']}** có chi phí thấp nhất ({cheapest['cost']:,.0f} USD so với "
-            f"{chosen['cost']:,.0f} USD của cấu hình đang dùng): ngưỡng được tối ưu trên validation chỉ có "
-            f"{d['splits']['valid']['n_fraud']} gian lận nên dao động giữa các giai đoạn. Các chiến lược "
-            'chi phí / FPR mục tiêu cho kết quả gần nhau và đều vượt xa "tối đa F1" về số tiền chặn được.'
-        )
-    else:
-        w(f"- Cấu hình đang dùng cũng có chi phí thấp nhất trên test ({chosen['cost']:,.0f} USD).")
-    w(
-        "- Ngưỡng tối đa F1 cho precision rất cao nhưng bỏ lọt nhiều gian lận; hạ ngưỡng về vùng "
-        "0,02–0,05 tăng TPR thêm 10–20 điểm % với FPR vẫn < 1%."
+        f"Chi phí = tiền gian lận bị bỏ lọt + {fp_cost:.0f} EUR × số báo nhầm (chi phí review + phiền hà "
+        "khách hàng). ✅ = cấu hình đang dùng trong production."
     )
     w("")
     w(f"![Threshold trade-off]({report['figures']['tradeoff']})")
@@ -711,7 +745,7 @@ def write_report(cfg, report: dict[str, Any], out_path) -> None:
     w("")
     w("### 5.3 Độ nhạy theo chi phí của một báo nhầm")
     w("")
-    w("| Chi phí 1 báo nhầm (USD) | Ngưỡng tối ưu | TPR | FPR | Precision |")
+    w("| Chi phí 1 báo nhầm (EUR) | Ngưỡng tối ưu | TPR | FPR | Precision |")
     w("|---:|---:|---:|---:|---:|")
     for s in st["cost_sensitivity"]:
         w(
@@ -720,14 +754,14 @@ def write_report(cfg, report: dict[str, Any], out_path) -> None:
     w("")
     w(f"![Cost curve]({report['figures']['cost']})")
     w("")
-    w("## 6. Độ trễ của service (yêu cầu < 50 ms)")
-    w("")
-    w(
-        "Đo bằng `scripts/benchmark_latency.py`: request HTTP thật tới `/v1/predict` "
-        "(Feast online + Redis velocity + XGBoost + SHAP), client chạy trên cùng máy."
-    )
-    w("")
     if report.get("latency_benchmarks"):
+        w("## 6. Độ trễ của service (yêu cầu < 50 ms)")
+        w("")
+        w(
+            "Đo bằng `scripts/benchmark_latency.py`: request HTTP thật tới `/v1/predict` "
+            "(biến đổi feature + XGBoost + SHAP), client chạy trên cùng máy."
+        )
+        w("")
         w(
             "| Client đồng thời | Worker | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Server p99 (ms) | Đạt < 50 ms (p99) |"
         )
@@ -739,74 +773,83 @@ def write_report(cfg, report: dict[str, Any], out_path) -> None:
                 f"{c['p95']:.1f} | {c['p99']:.1f} | {sv['p99']:.1f} | {'✅' if b['slo_met'] else '❌'} |"
             )
         w("")
-    w(
-        f"- Suy luận model thuần: {best['model']} {best['latency_ms_single']:.2f} ms / giao dịch; "
-        "biến đổi feature viết bằng numpy thuần (~0,5 ms, trước đây ~35 ms với pandas)."
-    )
-    w(
-        "- Redis: 3–4 round-trip / request (cache idempotency, Feast online, velocity MULTI, ghi cache), "
-        "mỗi round-trip ~0,1–1 ms."
-    )
-    w(
-        "- Khi số request đồng thời vượt số core, độ trễ tăng do xếp hàng → scale ngang "
-        "(`WEB_CONCURRENCY`, số replica) theo throughput mục tiêu."
-    )
+    w("## 7. Kết luận & khuyến nghị cấu hình")
     w("")
-    w("## 7. Khuyến nghị cấu hình")
-    w("")
-    w(f"- **Mô hình:** {best['model']}, `scale_pos_weight = 1`, early stopping theo PR-AUC.")
+    for line in conclusions(report):
+        w(f"- {line}")
     w(
-        "- **Hai ngưỡng:** `REVIEW` theo chiến lược tối thiểu chi phí (hoặc FPR mục tiêu nếu đội review có "
-        "năng lực giới hạn); `DECLINE` ở 0,9 để chỉ tự động từ chối các ca gần như chắc chắn."
-    )
-    w(
-        "- Khi chi phí báo nhầm tăng (khách hàng VIP, mùa cao điểm), dịch ngưỡng lên theo bảng 5.3; "
-        "thay đổi chỉ cần sửa `configs/config.yaml` và retrain, không đổi code."
+        "- **Hai ngưỡng:** `REVIEW` theo chiến lược tối thiểu chi phí (hoặc FPR mục tiêu nếu đội review "
+        "có năng lực giới hạn); `DECLINE` ở 0,9 để chỉ tự động từ chối các ca gần như chắc chắn. "
+        "Khi chi phí báo nhầm thay đổi, dịch ngưỡng theo bảng 5.3: chỉ cần sửa `configs/config.yaml` và retrain."
     )
     w(
         "- Theo dõi TPR/FPR thực tế từ nhãn phản hồi (`/v1/feedback`); auto-retrain khi recall < "
         f"{_pct(cfg['monitoring']['retrain']['min_recall'], 0)} hoặc FPR > {_pct(cfg['monitoring']['retrain']['max_fpr'], 0)}."
     )
-    w("")
-    w("*Lưu ý: kết quả trên dữ liệu tổng hợp; với dữ liệu thật cần chạy lại `make compare`.*")
     out_path.write_text("\n".join(L) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
-def run() -> dict[str, Any]:
-    cfg = load_config()
+def build_data(cfg, df: pd.DataFrame) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Ma trận feature + nhãn cho 3 tập (chia theo thời gian) và thống kê mô tả."""
     tcfg = cfg["training"]
-    df = load_training_frame(cfg)
     tr, va, te = time_split(df, tcfg["valid_fraction"], tcfg["test_fraction"])
     data = {
         "X_tr": build_model_frame(tr).to_numpy(),
         "X_va": build_model_frame(va).to_numpy(),
         "X_te": build_model_frame(te).to_numpy(),
-        "y_tr": tr["is_fraud"].to_numpy(),
-        "y_va": va["is_fraud"].to_numpy(),
-        "y_te": te["is_fraud"].to_numpy(),
-        "a_va": va["amount"].to_numpy(),
-        "a_te": te["amount"].to_numpy(),
-        "test_days": max(
-            (te.event_timestamp.max() - te.event_timestamp.min()).total_seconds() / 86400, 1e-9
-        ),
+        "y_tr": tr["Class"].to_numpy(),
+        "y_va": va["Class"].to_numpy(),
+        "y_te": te["Class"].to_numpy(),
+        "a_va": va["Amount"].to_numpy(),
+        "a_te": te["Amount"].to_numpy(),
+        "test_days": max((te.Time.max() - te.Time.min()) / 86400, 1e-9),
     }
 
+    def info(part: pd.DataFrame) -> dict[str, Any]:
+        """Thống kê số giao dịch, số gian lận và khoảng thời gian của một tập."""
+        return {
+            "n": int(len(part)),
+            "n_fraud": int(part.Class.sum()),
+            "fraud_rate": float(part.Class.mean()),
+            "start_hour": float(part.Time.min() / 3600),
+            "end_hour": float(part.Time.max() / 3600),
+        }
+
+    meta = {
+        "n_total": int(len(df)),
+        "n_fraud": int(df.Class.sum()),
+        "fraud_rate": float(df.Class.mean()),
+        "imbalance_ratio": float((df.Class == 0).sum() / max(df.Class.sum(), 1)),
+        "splits": {"train": info(tr), "valid": info(va), "test": info(te)},
+    }
+    return data, meta
+
+
+def run() -> dict[str, Any]:
+    """Chạy toàn bộ so sánh mô hình và ghi báo cáo, biểu đồ, JSON kết quả."""
+    cfg = load_config()
+    # So sánh trên bộ dữ liệu gốc (không gồm dữ liệu production) để kết quả tái lập được
+    df = load_base(cfg)
+    data, meta = build_data(cfg, df)
+    log.info(
+        "creditcard.csv: %d giao dịch, %d gian lận (test %d)",
+        meta["n_total"],
+        meta["n_fraud"],
+        meta["splits"]["test"]["n_fraud"],
+    )
+
     models = []
-    for name, fit in [
-        (
-            "XGBoost",
-            lambda: fit_xgboost(cfg, data["X_tr"], data["y_tr"], data["X_va"], data["y_va"]),
-        ),
-        ("Random Forest", lambda: fit_random_forest(cfg, data["X_tr"], data["y_tr"])),
-        ("Isolation Forest", lambda: fit_isolation_forest(cfg, data["X_tr"])),
-        ("Autoencoder", lambda: fit_autoencoder(cfg, data["X_tr"], data["y_tr"])),
+    for fit in [
+        lambda: fit_xgboost(cfg, data["X_tr"], data["y_tr"], data["X_va"], data["y_va"]),
+        lambda: fit_random_forest(cfg, data["X_tr"], data["y_tr"]),
+        lambda: fit_isolation_forest(cfg, data["X_tr"]),
+        lambda: fit_autoencoder(cfg, data["X_tr"], data["y_tr"]),
     ]:
-        m = fit()
-        r = assess(cfg, m, data)
+        r = assess(cfg, fit(), data)
         log.info(
             "%-17s PR-AUC=%.4f ROC-AUC=%.4f train=%.1fs latency=%.2fms",
-            name,
+            r["model"],
             r["pr_auc"],
             r["roc_auc"],
             r["train_seconds"],
@@ -815,29 +858,19 @@ def run() -> dict[str, Any]:
         models.append(r)
     models.sort(key=lambda r: -r["pr_auc"])
 
-    study = threshold_study(cfg, models[0]["_scores"], data)
+    prod = next(r for r in models if r["model"] == "XGBoost")
+    study = threshold_study(cfg, prod["_scores"], data)
     ablation = imbalance_ablation(cfg, data)
 
-    def split_info(part: pd.DataFrame) -> dict[str, Any]:
-        return {
-            "n": int(len(part)),
-            "n_fraud": int(part.is_fraud.sum()),
-            "fraud_rate": float(part.is_fraud.mean()),
-            "start": str(part.event_timestamp.min()),
-            "end": str(part.event_timestamp.max()),
-        }
-
     out_dir = cfg.path("reports")
-    figures = make_figures(models, study, data, out_dir / "figures")
+    figures = make_figures(models, study, data, out_dir / "figures", prod)
     report = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "data": {
-            "n_total": int(len(df)),
-            "fraud_rate": float(df.is_fraud.mean()),
-            "imbalance_ratio": float((df.is_fraud == 0).sum() / max(df.is_fraud.sum(), 1)),
-            "splits": {"train": split_info(tr), "valid": split_info(va), "test": split_info(te)},
-        },
+        "source": cfg["paths"]["dataset"],
+        "features": MODEL_FEATURES,
+        "data": meta,
         "models": models,
+        "production_model": prod["model"],
         "threshold_study": study,
         "imbalance_ablation": ablation,
         "figures": figures,

@@ -1,39 +1,48 @@
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
-Channel = Literal["pos", "online", "atm"]
-Category = Literal[
-    "grocery",
-    "gas",
-    "restaurant",
-    "online_retail",
-    "electronics",
-    "travel",
-    "entertainment",
-    "health",
-    "jewelry",
-    "atm_withdrawal",
-]
+from fraud_detection.data.dataset import PCA_COLUMNS
+
 Decision = Literal["APPROVE", "REVIEW", "DECLINE"]
 
+# Một giao dịch gian lận thật trong creditcard.csv (V1..V28 làm tròn 3 chữ số)
+_EXAMPLE_PCA = (
+    "-2.312 1.952 -1.610 3.998 -0.522 -1.427 -2.537 1.392 -2.770 -2.772 3.202 -2.900 -0.595 "
+    "-4.289 0.390 -1.141 -2.830 -0.017 0.417 0.127 0.517 -0.035 -0.465 0.320 0.045 0.178 "
+    "0.261 -0.143"
+)
+_EXAMPLE = {
+    "transaction_id": "T-demo-0001",
+    "Time": 406.0,
+    **{c: float(v) for c, v in zip(PCA_COLUMNS, _EXAMPLE_PCA.split(), strict=True)},
+    "Amount": 0.0,
+}
 
-class TransactionRequest(BaseModel):
-    transaction_id: str = Field(min_length=1, max_length=64, examples=["T-demo-0001"])
-    user_id: int = Field(gt=0, examples=[42])
-    merchant_id: int = Field(gt=0, examples=[17])
-    amount: float = Field(gt=0, le=1_000_000, examples=[129.99])
-    channel: Channel = Field(examples=["pos"])
-    merchant_category: Category = Field(examples=["electronics"])
-    latitude: float = Field(ge=-90, le=90, examples=[21.0285])
-    longitude: float = Field(ge=-180, le=180, examples=[105.8542])
-    timestamp: datetime | None = Field(
+
+class _TransactionBase(BaseModel):
+    """Một giao dịch theo schema creditcard.csv (V1..V28 là thành phần PCA của hệ thống nguồn)."""
+
+    model_config = ConfigDict(json_schema_extra={"examples": [_EXAMPLE]})
+
+    transaction_id: str = Field(min_length=1, max_length=64)
+    Amount: float = Field(ge=0, le=1_000_000, description="Số tiền giao dịch (EUR)")
+    Time: float | None = Field(
         default=None,
-        description="Thời điểm giao dịch (ISO-8601). Bỏ trống = thời điểm hiện tại (UTC).",
+        ge=0,
+        description="Giây kể từ mốc 00:00 (như cột Time của creditcard.csv), dùng tính giờ trong "
+        "ngày. Bỏ trống = giờ hiện tại của server (UTC).",
     )
+
+
+# V1..V28: bắt buộc, số thực hữu hạn
+TransactionRequest = create_model(
+    "TransactionRequest",
+    __base__=_TransactionBase,
+    **{c: (float, Field(allow_inf_nan=False)) for c in PCA_COLUMNS},
+)
 
 
 class Reason(BaseModel):
@@ -63,7 +72,6 @@ class FeedbackRequest(BaseModel):
 class ModelInfo(BaseModel):
     version: str
     created_at: str
-    feature_service: str
     n_features: int
     threshold: float
     test_metrics: dict

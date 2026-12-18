@@ -12,6 +12,7 @@ from sklearn.metrics import (
 
 
 def best_f1_threshold(y_true: np.ndarray, scores: np.ndarray) -> float:
+    """Tìm ngưỡng cho F1 lớn nhất."""
     precision, recall, thresholds = precision_recall_curve(y_true, scores)
     f1 = 2 * precision * recall / np.clip(precision + recall, 1e-12, None)
     # precision_recall_curve trả về len(thresholds) = len(precision) - 1
@@ -20,6 +21,7 @@ def best_f1_threshold(y_true: np.ndarray, scores: np.ndarray) -> float:
 
 
 def recall_at_precision(y_true: np.ndarray, scores: np.ndarray, min_precision: float) -> float:
+    """Recall lớn nhất đạt được khi precision không thấp hơn mức yêu cầu."""
     precision, recall, _ = precision_recall_curve(y_true, scores)
     ok = recall[precision >= min_precision]
     return float(ok.max()) if len(ok) else 0.0
@@ -28,6 +30,7 @@ def recall_at_precision(y_true: np.ndarray, scores: np.ndarray, min_precision: f
 def evaluate(
     y_true: np.ndarray, scores: np.ndarray, threshold: float, amounts: np.ndarray | None = None
 ) -> dict[str, float]:
+    """Tính các metric phân loại tại một ngưỡng (và tỉ lệ tiền gian lận chặn được)."""
     y_pred = (scores >= threshold).astype(int)
     tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
     precision = tp / max(tp + fp, 1)
@@ -127,6 +130,7 @@ def select_threshold(
 
 
 def tpr_at_fpr(y_true: np.ndarray, scores: np.ndarray, target_fpr: float) -> float:
+    """TPR lớn nhất đạt được khi FPR không vượt mức mục tiêu."""
     c = operating_curve(y_true, scores)
     ok = c["fpr"] <= target_fpr
     return float(c["tpr"][ok].max()) if ok.any() else 0.0

@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 from fraud_detection.config import load_config
-from fraud_detection.training.registry import ModelRegistry
+from fraud_detection.training.registry import get_registry
 
 log = logging.getLogger(__name__)
 EPS = 1e-4
@@ -29,6 +29,7 @@ SCORE_EDGES = [0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 0.9]
 
 
 def _edges(values: np.ndarray, bins: int) -> list[float]:
+    """Tính các mốc chia bin theo phân vị cho một feature."""
     values = values[np.isfinite(values)]
     if len(values) == 0:
         return []
@@ -48,12 +49,14 @@ def _proportions(values: np.ndarray, edges: list[float]) -> list[float]:
 
 
 def psi(expected: list[float], actual: list[float]) -> float:
+    """Tính Population Stability Index giữa phân phối kỳ vọng và thực tế."""
     e = np.clip(np.asarray(expected), EPS, None)
     a = np.clip(np.asarray(actual), EPS, None)
     return float(np.sum((a - e) * np.log(a / e)))
 
 
 def build_reference(X: pd.DataFrame, scores: np.ndarray, bins: int = 10) -> dict[str, Any]:
+    """Lưu phân phối feature và score lúc train để làm mốc so sánh drift."""
     ref: dict[str, Any] = {"features": {}, "n_samples": int(len(X))}
     for col in X.columns:
         v = X[col].to_numpy(dtype="float64")
@@ -66,6 +69,7 @@ def build_reference(X: pd.DataFrame, scores: np.ndarray, bins: int = 10) -> dict
 def compute_drift(
     reference: dict[str, Any], current: pd.DataFrame, current_scores: np.ndarray
 ) -> dict[str, Any]:
+    """Tính PSI của từng feature và của score so với phân phối tham chiếu."""
     feats = {}
     for col, ref in reference["features"].items():
         if col not in current:
@@ -82,6 +86,7 @@ def compute_drift(
 
 
 def load_prediction_log(path, limit: int | None = None) -> pd.DataFrame:
+    """Đọc log dự đoán thành DataFrame feature, kèm score và version model."""
     rows = []
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -98,9 +103,10 @@ def load_prediction_log(path, limit: int | None = None) -> pd.DataFrame:
 
 
 def run(limit: int | None = 5000) -> dict[str, Any]:
+    """Tính báo cáo drift cho model production từ log dự đoán gần nhất."""
     cfg = load_config()
     mcfg = cfg["monitoring"]
-    registry = ModelRegistry(cfg.path("model_registry"))
+    registry = get_registry(cfg)
     version = registry.production_version()
     log_path = cfg.path("prediction_log")
     report: dict[str, Any] = {
@@ -137,6 +143,7 @@ def run(limit: int | None = 5000) -> dict[str, Any]:
 
 
 def main() -> int:
+    """Chạy kiểm tra drift, ghi báo cáo và trả 2 nếu phát hiện drift."""
     cfg = load_config()
     report = run()
     out = cfg.path("drift_report")

@@ -4,28 +4,27 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fraud-detection"
-version = "0.1.0"
-description = "Hệ thống Phát hiện Giao dịch Gian lận Tín dụng (MLOps: Feast + XGBoost + Redis + FastAPI)"
+version = "0.2.0"
+description = "Hệ thống Phát hiện Giao dịch Gian lận Tín dụng (MLOps: XGBoost + MLflow + FastAPI, dữ liệu creditcard.csv)"
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
 dependencies = [
-    "feast[redis]>=0.40",
     "xgboost>=2.0",
     "scikit-learn>=1.3",
     "pandas>=2.0",
     "numpy>=1.24",
     "pyarrow>=14",
-    "redis>=5.0",
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
     "pydantic>=2.5",
     "pyyaml>=6.0",
     "prometheus-client>=0.19",
     "matplotlib>=3.7",
+    "mlflow>=3.1,<4",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.4", "fakeredis>=2.20"]
+dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.4"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -38,7 +37,7 @@ addopts = "-q"
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-src = ["src", "tests", "pipelines", "feature_repo"]
+src = ["src", "tests", "pipelines"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
@@ -47,4 +46,3 @@ ignore = ["B008"]
 [tool.ruff.lint.per-file-ignores]
 # chuỗi template bảng Markdown của báo cáo
 "src/fraud_detection/training/compare.py" = ["E501"]
-"scripts/demo_auto_retrain.py" = ["E501"]

@@ -83,10 +83,12 @@ def decide(drift_report: dict, perf: dict, state: dict, cfg: dict, now: datetime
 
 
 def read_state(path: Path) -> dict[str, Any]:
+    """Đọc trạng thái lần retrain gần nhất (chưa có thì trả về dict rỗng)."""
     return json.loads(path.read_text()) if path.exists() else {}
 
 
 def write_state(path: Path, state: dict[str, Any]) -> None:
+    """Ghi trạng thái retrain ra file JSON."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
 
@@ -94,10 +96,10 @@ def write_state(path: Path, state: dict[str, Any]) -> None:
 def check() -> dict[str, Any]:
     """Chạy drift + hiệu năng, trả về quyết định (kèm số liệu) và ghi báo cáo."""
     from fraud_detection.monitoring import drift
-    from fraud_detection.training.registry import ModelRegistry
+    from fraud_detection.training.registry import get_registry
 
     cfg = load_config()
-    version = ModelRegistry(cfg.path("model_registry")).production_version()
+    version = get_registry(cfg).production_version()
     drift_report = drift.run()
     perf = live_performance(cfg.path("prediction_log"), cfg.path("feedback_log"), version)
     state = read_state(cfg.path("retrain_state"))

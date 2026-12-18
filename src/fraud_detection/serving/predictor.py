@@ -1,72 +1,65 @@
-"""Logic inference: Feast online features + Redis velocity -> transform -> XGBoost -> quyết định."""
+"""Logic inference: request -> transform -> XGBoost (+ SHAP) -> quyết định."""
 
 from __future__ import annotations
 
 import json
 import logging
-import math
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 import numpy as np
 import xgboost as xgb
 
-from fraud_detection.features.realtime import VelocityStore
-from fraud_detection.features.transform import (
-    BATCH_FEATURES,
-    MODEL_FEATURES,
-    build_feature_vector,
-)
-from fraud_detection.serving.schemas import TransactionRequest
-from fraud_detection.training.registry import LoadedModel, ModelRegistry
+from fraud_detection.features.transform import MODEL_FEATURES, build_feature_vector
+from fraud_detection.training.registry import LoadedModel
 
 log = logging.getLogger(__name__)
 
 
-class OnlineFeatureClient(Protocol):
-    def get(self, user_id: int, merchant_id: int) -> dict[str, Any]: ...
+class LRUCache:
+    """Cache kết quả theo transaction_id (idempotency) trong bộ nhớ, an toàn đa luồng."""
+
+    def __init__(self, maxsize: int):
+        """Tạo cache rỗng chứa tối đa maxsize phần tử."""
+        self.maxsize = maxsize
+        self._data: OrderedDict[str, dict] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: str) -> dict | None:
+        """Lấy kết quả đã cache theo khóa (None nếu chưa có)."""
+        with self._lock:
+            value = self._data.get(key)
+            if value is not None:
+                self._data.move_to_end(key)
+            return value
+
+    def set(self, key: str, value: dict) -> None:
+        """Lưu kết quả vào cache, loại bỏ phần tử cũ nhất khi vượt dung lượng."""
+        with self._lock:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self.maxsize:
+                self._data.popitem(last=False)
 
 
-class FeastOnlineFeatureClient:
-    """Đọc feature batch mới nhất từ Feast online store (Redis)."""
-
-    def __init__(self, store, feature_service: str):
-        self.store = store
-        service = store.get_feature_service(feature_service)
-        # Dùng danh sách "view:feature" thay vì FeatureService => khỏi tra registry mỗi request
-        self.refs = [
-            f"{proj.name_to_use()}:{f.name}"
-            for proj in service.feature_view_projections
-            for f in proj.features
-        ]
-
-    def get(self, user_id: int, merchant_id: int) -> dict[str, Any]:
-        resp = self.store.get_online_features(
-            features=self.refs, entity_rows=[{"user_id": user_id, "merchant_id": merchant_id}]
-        ).to_dict()
-        return {k: v[0] for k, v in resp.items()}
+def seconds_of_day(now: datetime | None = None) -> float:
+    """Số giây đã trôi qua kể từ 00:00 (UTC) của thời điểm hiện tại."""
+    now = now or datetime.now(timezone.utc)
+    return float(now.hour * 3600 + now.minute * 60 + now.second)
 
 
 class FraudPredictor:
-    def __init__(
-        self,
-        registry: ModelRegistry,
-        feature_client: OnlineFeatureClient,
-        redis_client,
-        cfg: dict,
-        prediction_log: Path | None = None,
-    ):
+    def __init__(self, registry, cfg: dict, prediction_log: Path | None = None):
+        """Khởi tạo predictor từ registry (local hoặc MLflow) và cấu hình serving."""
         self.registry = registry
-        self.features = feature_client
-        self.redis = redis_client
         scfg = cfg["serving"]
         self.decline_threshold = float(scfg["decline_threshold"])
-        self.cache_ttl = int(scfg["prediction_cache_ttl_seconds"])
         self.top_reasons = int(scfg["top_reasons"])
-        self.velocity = VelocityStore(redis_client, int(scfg["velocity_window_seconds"]))
+        self.cache = LRUCache(int(scfg["prediction_cache_size"]))
         self.prediction_log = prediction_log
         self._log_lock = threading.Lock()
         self._model_lock = threading.Lock()
@@ -74,6 +67,7 @@ class FraudPredictor:
 
     # ------------------------------------------------------------ model lifecycle
     def load_model(self, version: str | None = None) -> str:
+        """Nạp một version model (mặc định production) và kiểm tra feature tương thích."""
         model = self.registry.load(version)
         missing = set(model.features) - set(MODEL_FEATURES)
         if missing:
@@ -91,6 +85,7 @@ class FraudPredictor:
 
     @property
     def ready(self) -> bool:
+        """True khi đã có model để chấm điểm."""
         return self.model is not None
 
     def refresh_if_changed(self) -> str | None:
@@ -105,65 +100,41 @@ class FraudPredictor:
 
     # ------------------------------------------------------------ inference
     def _decide(self, prob: float, review_threshold: float) -> str:
+        """Đổi xác suất gian lận thành quyết định APPROVE / REVIEW / DECLINE."""
         if prob >= self.decline_threshold:
             return "DECLINE"
         if prob >= review_threshold:
             return "REVIEW"
         return "APPROVE"
 
-    def predict(self, req: TransactionRequest) -> tuple[dict[str, Any], dict[str, float] | None]:
-        """Trả về (response, model_features). model_features = None nếu lấy từ cache."""
+    def predict(self, req) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Trả về (response, thông tin để log). Thông tin log = None nếu lấy từ cache."""
         t0 = time.perf_counter()
-        cache_key = f"pred:{req.transaction_id}"
-        # Idempotency: gửi lại cùng transaction_id => trả kết quả cũ, không đếm velocity lần 2
-        cached = self.redis.get(cache_key)
+        # Idempotency: gửi lại cùng transaction_id => trả kết quả cũ
+        cached = self.cache.get(req.transaction_id)
         if cached:
-            resp = json.loads(cached)
-            resp.update(cached=True, latency_ms=round((time.perf_counter() - t0) * 1000, 2))
+            resp = {**cached, "cached": True}
+            resp["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
             return resp, None
 
         model = self.model
         if model is None:
             raise RuntimeError("Model chưa được nạp")
-        ts = req.timestamp or datetime.now(timezone.utc)
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
-
-        online = self.features.get(req.user_id, req.merchant_id)
-        velocity = self.velocity.get_and_record(
-            req.user_id,
-            req.transaction_id,
-            ts.timestamp(),
-            req.amount,
-            req.merchant_id,
-            req.latitude,
-            req.longitude,
-        )
-        row = {
-            "ts": ts.timestamp(),
-            "amount": req.amount,
-            "channel": req.channel,
-            "merchant_category": req.merchant_category,
-            "latitude": req.latitude,
-            "longitude": req.longitude,
-            **{k: online.get(k) for k in BATCH_FEATURES},
-            **velocity,
-        }
-        # Đường numpy thuần (không pandas) -> transform ~0.1ms thay vì ~20ms
+        row = req.model_dump()
+        row["Time"] = row["Time"] if row["Time"] is not None else seconds_of_day()
         x = build_feature_vector(row)[:, self._feature_idx]
         dmat = xgb.DMatrix(x, feature_names=model.features)
         prob = float(model.booster.predict(dmat)[0])
         contribs = model.booster.predict(dmat, pred_contribs=True)[0][:-1]  # bỏ cột bias
 
-        order = np.argsort(-contribs)[: self.top_reasons]
         values = x[0].astype("float64")
         reasons = [
             {
                 "feature": model.features[i],
-                "value": None if math.isnan(values[i]) else round(float(values[i]), 4),
+                "value": round(float(values[i]), 4),
                 "contribution": round(float(contribs[i]), 4),
             }
-            for i in order
+            for i in np.argsort(-contribs)[: self.top_reasons]
             if contribs[i] > 0
         ]
         resp = {
@@ -176,28 +147,27 @@ class FraudPredictor:
             "reasons": reasons,
             "cached": False,
         }
-        self.redis.set(cache_key, json.dumps(resp), ex=self.cache_ttl)
-        resp["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
-        model_features = {
-            k: (None if math.isnan(v) else float(v))
-            for k, v in zip(model.features, values, strict=True)
+        self.cache.set(req.transaction_id, resp)
+        resp = {**resp, "latency_ms": round((time.perf_counter() - t0) * 1000, 2)}
+        log_info = {
+            "time": row["Time"],
+            "features": {k: float(v) for k, v in zip(model.features, values, strict=True)},
         }
-        return resp, model_features
+        return resp, log_info
 
     # ------------------------------------------------------------ logging
-    def log_prediction(
-        self, req: TransactionRequest, resp: dict, features: dict[str, float]
-    ) -> None:
+    def log_prediction(self, req, resp: dict, log_info: dict[str, Any]) -> None:
         """Ghi log dự đoán (jsonl) phục vụ monitoring drift & tạo dữ liệu retrain."""
         if self.prediction_log is None:
             return
         record = {
             "logged_at": datetime.now(timezone.utc).isoformat(),
             "request": req.model_dump(mode="json"),
+            "time": log_info["time"],
             "fraud_probability": resp["fraud_probability"],
             "decision": resp["decision"],
             "model_version": resp["model_version"],
-            "features": features,
+            "features": log_info["features"],
         }
         with self._log_lock:
             self.prediction_log.parent.mkdir(parents=True, exist_ok=True)

@@ -9,3 +9,4 @@ __pycache__/
 # Artefact sinh ra bởi pipeline
 /data/
 /models/
+/mlflow/
