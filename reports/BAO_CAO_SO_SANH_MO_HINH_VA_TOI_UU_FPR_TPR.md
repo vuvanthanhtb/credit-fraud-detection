@@ -1,6 +1,6 @@
 # Báo cáo so sánh mô hình & tối ưu hóa FPR/TPR
 
-*Hệ thống Phát hiện Giao dịch Gian lận Tín dụng — sinh tự động lúc 2026-12-18 14:31 UTC bởi `make compare`*
+*Hệ thống Phát hiện Giao dịch Gian lận Tín dụng — sinh tự động lúc 2026-12-19 15:02 UTC bởi `make compare`*
 
 Dữ liệu: `creditcard.csv` được cấp: giao dịch thẻ của chủ thẻ châu Âu trong 2 ngày. Feature V1–V28 là thành phần PCA đã ẩn danh; chỉ `Time` và `Amount` (EUR) giữ nguyên.
 
@@ -10,7 +10,7 @@ Dữ liệu: `creditcard.csv` được cấp: giao dịch thẻ của chủ th�
 - **Random Forest** tốt nhất: PR-AUC **0.776** (KTC 95% 0.67–0.88), ROC-AUC 0.981, TPR 75.0% khi FPR được giới hạn ở 0,1%.
 - Mô hình không giám sát tốt nhất (Autoencoder) chỉ đạt PR-AUC 0.264: phát hiện được "bất thường" nhưng nhiều giao dịch bất thường lại hợp lệ.
 - Model production **XGBoost** (PR-AUC 0.751) với `threshold.strategy = cost`: TPR **75.0%**, FPR **0.028%** (2.8 báo nhầm / 10.000 giao dịch hợp lệ), precision 76.5%, chặn 61.5% giá trị gian lận.
-- Độ trễ suy luận 1 giao dịch: XGBoost 0.10 ms; toàn bộ API p50 ≈ 0.84 ms (yêu cầu < 50 ms).
+- Độ trễ suy luận 1 giao dịch: XGBoost 11.99 ms; toàn bộ API p50 ≈ 0.84 ms (yêu cầu < 50 ms).
 
 ## 2. Dữ liệu và thiết lập thí nghiệm
 
@@ -29,10 +29,10 @@ Dữ liệu: `creditcard.csv` được cấp: giao dịch thẻ của chủ th�
 
 | Mô hình | Loại | PR-AUC | KTC 95% | ROC-AUC | TPR @ FPR 0,1% | TPR @ FPR 0,5% | TPR @ FPR 1% | Train (s) | Latency 1 GD (ms) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Random Forest | Có giám sát | **0.776** | 0.67–0.88 | 0.981 | 75.0% | 84.6% | 84.6% | 10.8 | 7.25 |
-| XGBoost | Có giám sát | **0.751** | 0.64–0.86 | 0.981 | 75.0% | 78.8% | 78.8% | 0.7 | 0.10 |
-| Autoencoder | Không giám sát | **0.264** | 0.17–0.39 | 0.936 | 36.5% | 59.6% | 65.4% | 4.7 | 3.18 |
-| Isolation Forest | Không giám sát | **0.096** | 0.06–0.15 | 0.945 | 0.0% | 46.2% | 59.6% | 0.9 | 7.69 |
+| Random Forest | Có giám sát | **0.776** | 0.67–0.88 | 0.981 | 75.0% | 84.6% | 84.6% | 10.6 | 6.90 |
+| XGBoost | Có giám sát | **0.751** | 0.64–0.86 | 0.981 | 75.0% | 78.8% | 78.8% | 0.9 | 11.99 |
+| Autoencoder | Không giám sát | **0.264** | 0.17–0.39 | 0.936 | 36.5% | 59.6% | 65.4% | 4.5 | 2.93 |
+| Isolation Forest | Không giám sát | **0.096** | 0.06–0.15 | 0.945 | 0.0% | 46.2% | 59.6% | 0.8 | 7.34 |
 
 *TPR @ FPR x: ngưỡng chọn trên validation sao cho FPR ≤ x, sau đó đo TPR thực tế trên test. KTC 95%: khoảng tin cậy bootstrap của PR-AUC (test chỉ có 52 gian lận); chênh lệch nằm trong KTC chồng lấp không có ý nghĩa thống kê.*
 

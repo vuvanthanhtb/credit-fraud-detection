@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-18 14:31 UTC",
+  "generated_at": "2026-12-19 15:02 UTC",
   "source": "data/raw/creditcard.csv",
   "features": [
     "V1",
@@ -67,8 +67,8 @@
       "model": "Random Forest",
       "kind": "supervised",
       "notes": "300 cây, class_weight=balanced_subsample",
-      "train_seconds": 10.81,
-      "latency_ms_single": 7.247,
+      "train_seconds": 10.6,
+      "latency_ms_single": 6.903,
       "pr_auc": 0.7762671414336697,
       "pr_auc_ci95": [
         0.6723437452609103,
@@ -140,8 +140,8 @@
       "model": "XGBoost",
       "kind": "supervised",
       "notes": "72 cây, scale_pos_weight=1.0",
-      "train_seconds": 0.69,
-      "latency_ms_single": 0.095,
+      "train_seconds": 0.88,
+      "latency_ms_single": 11.99,
       "pr_auc": 0.750819881391898,
       "pr_auc_ci95": [
         0.6437139928806376,
@@ -213,8 +213,8 @@
       "model": "Autoencoder",
       "kind": "unsupervised",
       "notes": "MLP 30-24-8-24-30, chỉ học 60,000 giao dịch hợp lệ, 80 epoch",
-      "train_seconds": 4.65,
-      "latency_ms_single": 3.176,
+      "train_seconds": 4.46,
+      "latency_ms_single": 2.926,
       "pr_auc": 0.2644554937728171,
       "pr_auc_ci95": [
         0.17148297784782884,
@@ -286,8 +286,8 @@
       "model": "Isolation Forest",
       "kind": "unsupervised",
       "notes": "300 cây, không dùng nhãn, điểm = -score_samples",
-      "train_seconds": 0.87,
-      "latency_ms_single": 7.688,
+      "train_seconds": 0.84,
+      "latency_ms_single": 7.336,
       "pr_auc": 0.09587132313608628,
       "pr_auc_ci95": [
         0.05825635297430232,

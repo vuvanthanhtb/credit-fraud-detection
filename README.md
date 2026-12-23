@@ -4,6 +4,8 @@ Service chấm điểm gian lận thẻ tín dụng **thời gian thực** trên
 xây dựng theo quy trình **MLOps**: so sánh mô hình → tối ưu ngưỡng FPR/TPR → API độ trễ thấp (FastAPI)
 → giám sát drift → **tự động retrain** từ nhãn phản hồi.
 
+> **Mới tìm hiểu dự án?** Bắt đầu từ [Hướng dẫn cho người mới](docs/HUONG_DAN_NGUOI_MOI.md) → [Các bước đọc code](docs/HUONG_DAN_DOC_CODE.md).
+
 | Thành phần | Công nghệ | Vai trò |
 |---|---|---|
 | Dữ liệu | `data/raw/creditcard.csv` | 284.807 giao dịch thẻ trong 2 ngày, 492 gian lận (0,17%); V1–V28 (PCA), `Time`, `Amount` (EUR), `Class` |
@@ -113,6 +115,8 @@ Khi retrain: **ingest** (giao dịch production + nhãn → `data/raw/production
 ```
 ├── configs/config.yaml              # cấu hình trung tâm (đường dẫn, train, ngưỡng, gate, serving, monitoring)
 ├── data/raw/creditcard.csv          # dữ liệu được cấp (không commit)
+├── docs/HUONG_DAN_NGUOI_MOI.md      # hướng dẫn cho người mới
+├── docs/HUONG_DAN_DOC_CODE.md       # các bước đọc và nghiên cứu mã nguồn
 ├── docs/MO_TA_DU_LIEU.md            # mô tả dữ liệu + cách chia train / validation / test
 ├── src/fraud_detection/
 │   ├── data/        dataset.py      # đọc creditcard.csv   ingest.py  # vòng phản hồi production -> train
